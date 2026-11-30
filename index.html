@@ -3671,7 +3671,7 @@ function styleSourceFor(t, items) {
 }
 function copyStyle() {
   const c = selectionClip(); if (!c) return;
-  S.clipboard = c;
+  S.clipboard = c; markSystemClipboard();
   toast('Style copié : sélectionne d’autres objets puis Ctrl+Maj+V (ou 🖌)');
   refreshProps();
 }
@@ -4987,7 +4987,14 @@ function pasteItems(clip, dx, dy) {
   S.sel = newSel; commit();
   return newSel;
 }
-function copySel() { const c = selectionClip(); if (c) { S.clipboard = c; toast(`${c.items.length} objet${c.items.length > 1 ? 's' : ''} copié${c.items.length > 1 ? 's' : ''} · Ctrl+V : coller · Ctrl+Maj+V : coller le style sur la sélection`); refreshProps(); } }
+/* Le presse-papiers système reçoit une marque à chaque copie d'objets : Ctrl+V sait ainsi
+   si la dernière copie vient de la carte (objets) ou d'ailleurs (image, capture d'écran…). */
+const CLIP_MARK = 'atelier-cartographe/objets:';
+function markSystemClipboard() {
+  S.clipMark = CLIP_MARK + Date.now(); S.clipMarkDone = false;
+  setTimeout(() => { if (!S.clipMarkDone) { S.clipMarkDone = true; navigator.clipboard?.writeText(S.clipMark).catch(() => { }); } }, 30);
+}
+function copySel() { const c = selectionClip(); if (c) { S.clipboard = c; markSystemClipboard(); toast(`${c.items.length} objet${c.items.length > 1 ? 's' : ''} copié${c.items.length > 1 ? 's' : ''} · Ctrl+V : coller · Ctrl+Maj+V : coller le style sur la sélection`); refreshProps(); } }
 function cutSel() { copySel(); deleteSel(); }
 function pasteClip() { if (!S.clipboard || S.mode !== 'edit') return; const g = S.doc.grid.size; pasteItems(S.clipboard, g, g); S.clipboard = selectionClip() || S.clipboard; }
 function duplicateSel() { const c = selectionClip(); if (!c) return; const g = S.doc.grid.size; pasteItems(c, g, g); }
@@ -5109,8 +5116,8 @@ function onKey(e) {
   if (mod) {
     if (k === 'z' && S.mode === 'edit') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
     else if (k === 'y' && S.mode === 'edit') { e.preventDefault(); redo(); }
-    else if (k === 'c') { e.preventDefault(); copySel(); }
-    else if (k === 'x' && S.mode === 'edit') { e.preventDefault(); cutSel(); }
+    else if (k === 'c') { copySel(); }  // pas de preventDefault : l'événement copy écrit la marque dans le presse-papiers système
+    else if (k === 'x' && S.mode === 'edit') { cutSel(); }
     else if (k === 'v' && e.shiftKey) { e.preventDefault(); S.stylePasteAt = Date.now(); pasteStyle(); }
     else if (k === 'v') { /* géré par l'événement paste */ }
     else if (k === 'd' && S.mode === 'edit') { e.preventDefault(); duplicateSel(); }
@@ -5193,11 +5200,18 @@ async function init() {
     if (json) { const txt = await readFileAsText(json); confirmBox(`Ouvrir « ${esc(json.name)} » ? (une bibliothèque d’icônes sera fusionnée)`, () => loadFromText(txt), 'Ouvrir'); return; }
     importImages(files, svgPt(e));
   });
+  const onCopyEvt = e => {
+    if (e.target.matches?.('input, textarea, [contenteditable]') || !S.clipMark || S.clipMarkDone) return;
+    e.clipboardData?.setData('text/plain', S.clipMark); e.preventDefault(); S.clipMarkDone = true;
+  };
+  window.addEventListener('copy', onCopyEvt); window.addEventListener('cut', onCopyEvt);
   window.addEventListener('paste', e => {
     if (e.target.matches?.('input, textarea')) return;
     if (Date.now() - (S.stylePasteAt || 0) < 400) { e.preventDefault(); return; } // Ctrl+Maj+V = coller le style
+    const txt = e.clipboardData?.getData('text/plain') || '';
+    if (txt.startsWith(CLIP_MARK)) { e.preventDefault(); if (S.clipboard) pasteClip(); else toast('Ces objets ont été copiés dans une autre carte ou avant le rechargement de la page'); return; }
     const files = [...(e.clipboardData?.files || [])];
-    if (files.length) { e.preventDefault(); importImages(files); return; }
+    if (files.length) { e.preventDefault(); importImages(files); return; }  // dernière copie = une image venue d'ailleurs
     pasteClip();
   });
   window.addEventListener('beforeunload', e => { if (IDB.db && S.doc && !C.mapId) IDB.set('autosave', JSON.stringify(S.doc)); if (C.mapId && (C.pending.objs.size || C.pending.meta || C.flushing)) { cloudFlush(); e.preventDefault(); e.returnValue = ''; } });
