@@ -937,6 +937,7 @@ function partView(o, k) {
   const p = o.more[k - 1], v = { ...o, more: undefined, pts: p.pts, nodes: p.nodes, closed: !!p.closed, _part: k };
   for (const key of PART_KEYS) if (p[key] !== undefined) v[key] = p[key];
   if (p.hole) { v.align = v.align === 'inside' ? 'outside' : v.align === 'outside' ? 'inside' : v.align; v.offset = -(v.offset || 0); }
+  if (p.inner) { v.align = p.align ?? 'center'; v.offset = p.offset ?? 0; } // cloison entre deux pièces : centrée sur la limite
   return v;
 }
 function ensurePartNodes(o, k) {
@@ -3369,7 +3370,9 @@ function mergeWalls(walls) {
       const src = partRef(w, k), part = { closed: !!src.closed };
       if (src.nodes) part.nodes = deep(src.nodes); else part.pts = deep(src.pts);
       if (k && src.hole) part.hole = true;
+      if (k && src.inner) part.inner = true;
       for (const key of PART_KEYS) {
+        if (part.inner && (key === 'align' || key === 'offset') && src[key] === undefined) continue;
         const v = k && src[key] !== undefined ? src[key] : wallEff(w, key);
         if (JSON.stringify(v) !== JSON.stringify(wallEff(base, key))) part[key] = v;
       }
@@ -3398,6 +3401,85 @@ function contourParts(o) {
     : { nodes: deep(shapeNodes(o)).map(rn), closed };
   return [main, ...(closed ? (o.holes || []).filter(h => h.length > 2).map(h => ({ pts: deep(h), closed: true, hole: true })) : [])];
 }
+/* Pièces : contour extérieur commun + une seule cloison sur chaque limite partagée entre deux pièces.
+   Les zones visibles sont calculées de l'avant vers l'arrière (une pièce posée sur une autre la découpe). */
+/* Recale les formes presque jointives (jeu < tol) : sommets proches fusionnés, sommets proches d'un bord voisin posés dessus */
+function snapPolys(P, tol) {
+  const reps = [], snapPt = q => { for (const r of reps) if (Math.abs(r[0] - q[0]) <= tol && Math.abs(r[1] - q[1]) <= tol) return [r[0], r[1]]; reps.push([q[0], q[1]]); return [q[0], q[1]]; };
+  P = P.map(poly => poly.map(ring => ring.map(snapPt)));
+  const edges = []; P.forEach((poly, pi) => poly.forEach(ring => { for (let i = 0; i < ring.length - 1; i++) edges.push([pi, ring[i], ring[i + 1]]); }));
+  return P.map((poly, pi) => poly.map(ring => ring.map(q => {
+    for (const [pj, a, b] of edges) {
+      if (pj === pi) continue;
+      const dx = b[0] - a[0], dy = b[1] - a[1], L2 = dx * dx + dy * dy; if (!L2) continue;
+      const t = ((q[0] - a[0]) * dx + (q[1] - a[1]) * dy) / L2; if (t <= 0 || t >= 1) continue;
+      const x = a[0] + t * dx, y = a[1] + t * dy; if (Math.hypot(x - q[0], y - q[1]) <= tol) return [x, y];
+    }
+    return q;
+  })));
+}
+const roomTol = () => Math.max(0.5, ppu() * 0.05); // ~5 cm
+function roomWallParts(objs) {
+  const pc = polygonClipping, tol = roomTol();
+  const PS = snapPolys(objs.map(boolPoly), tol);
+  const regions = []; let acc = null;
+  for (const P of PS.reverse()) {
+    regions.push(...(acc ? pc.difference(P, acc) : [P]));
+    acc = acc ? pc.union(acc, P) : [P];
+  }
+  const outer = [];
+  for (const poly of acc) {
+    const rings = poly.map(cleanRing).filter(r => r.length >= 3 && Math.abs(polyArea(r)) > 1);
+    if (!rings.length) continue;
+    rings.forEach((r, i) => outer.push({ pts: r, closed: true, ...(i ? { hole: true } : {}) }));
+  }
+  // Sommets fusionnés (tolérance ~3 cm) puis arêtes de toutes les zones visibles
+  const V = [], vid = p => { for (let i = 0; i < V.length; i++) if (Math.abs(V[i][0] - p[0]) <= tol && Math.abs(V[i][1] - p[1]) <= tol) return i; V.push([p[0], p[1]]); return V.length - 1; };
+  const segs = [];
+  for (const poly of regions) for (const ring of poly) {
+    const r = cleanRing(ring); if (r.length < 3) continue;
+    const per = r.reduce((a, q, i) => a + dist(q, r[(i + 1) % r.length]), 0);
+    if (Math.abs(polyArea(r)) < tol * per) continue; // lamelle due à deux bords presque superposés
+    const ids = r.map(vid);
+    ids.forEach((a, i) => { const b = ids[(i + 1) % ids.length]; if (a !== b) segs.push([a, b]); });
+  }
+  // Coupe les arêtes aux sommets posés dessus (jonctions en T), puis compte les arêtes partagées
+  const cnt = new Map();
+  for (const [a, b] of segs) {
+    const A = V[a], B = V[b], dx = B[0] - A[0], dy = B[1] - A[1], L2 = dx * dx + dy * dy || 1, on = [];
+    V.forEach((q, i) => {
+      if (i === a || i === b) return;
+      const t = ((q[0] - A[0]) * dx + (q[1] - A[1]) * dy) / L2; if (t <= 1e-6 || t >= 1 - 1e-6) return;
+      if (Math.hypot(A[0] + t * dx - q[0], A[1] + t * dy - q[1]) <= tol) on.push([t, i]);
+    });
+    on.sort((x, y) => x[0] - y[0]);
+    let prev = a;
+    for (const v of [...on.map(x => x[1]), b]) { if (v !== prev) { const k = prev < v ? prev + ',' + v : v + ',' + prev; cnt.set(k, (cnt.get(k) || 0) + 1); } prev = v; }
+  }
+  const E = [...cnt].filter(([, n]) => n >= 2).map(([k]) => k.split(',').map(Number));
+  // Chaînage des cloisons en tracés les plus longs possible (on traverse tout droit les jonctions en T)
+  const adj = new Map(); E.forEach(([a, b], e) => { for (const v of [a, b]) { if (!adj.has(v)) adj.set(v, []); adj.get(v).push(e); } });
+  const used = new Set(), other = (e, v) => E[e][0] === v ? E[e][1] : E[e][0];
+  const dirOf = (e, v) => { const p = V[v], q = V[other(e, v)], l = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1; return [(q[0] - p[0]) / l, (q[1] - p[1]) / l]; };
+  const nextEdge = (v, d) => {
+    const all = adj.get(v) || [], free = all.filter(x => !used.has(x));
+    if (all.length === 2) return free[0] ?? null;
+    return free.find(x => { const n = dirOf(x, v); return n[0] * d[0] + n[1] * d[1] > 0.996; }) ?? null;
+  };
+  const walk = (v, e) => { const ids = [v]; while (e != null) { used.add(e); const d = dirOf(e, v); v = other(e, v); ids.push(v); e = nextEdge(v, d); } return ids; };
+  const inner = [];
+  for (let e0 = 0; e0 < E.length; e0++) {
+    if (used.has(e0)) continue;
+    const s0 = E[e0][0], fwd = walk(s0, e0);
+    let ids = fwd, closed = false;
+    if (fwd.length > 3 && fwd[fwd.length - 1] === s0) { ids = fwd.slice(0, -1); closed = true; }
+    else { const d = dirOf(e0, s0), back = nextEdge(s0, [-d[0], -d[1]]); if (back != null) ids = [...walk(s0, back).reverse(), ...fwd.slice(1)]; }
+    let pts = ids.map(i => [f1(V[i][0]), f1(V[i][1])]);
+    pts = pts.filter((q, i) => { if ((!closed && (i === 0 || i === pts.length - 1)) || pts.length < 3) return true; const a = pts[(i - 1 + pts.length) % pts.length], c = pts[(i + 1) % pts.length]; return Math.abs((q[0] - a[0]) * (c[1] - a[1]) - (q[1] - a[1]) * (c[0] - a[0])) > 0.05 * (dist(a, c) || 1); });
+    if (pts.length >= 2) inner.push({ pts, closed, inner: true });
+  }
+  return { outer, inner };
+}
 /* Fenêtre « Créer des murs » : une ou plusieurs formes → un seul objet mur */
 function wallsFromShapes(objs) {
   objs = stackOrder(objs.filter(o => o && BOOL_KINDS.has(o.kind) && canEdit(o)));
@@ -3409,33 +3491,45 @@ function wallsFromShapes(objs) {
   const what = single ? (anyClosed ? 'ce contour' : 'ce tracé') : `ces ${objs.length} formes`;
   const alignOpts = anyClosed ? { inside: 'À l’intérieur du contour', center: 'Centré sur le contour', outside: 'À l’extérieur du contour' } : { center: 'Centré sur le tracé', inside: 'À droite (sens du tracé)', outside: 'À gauche (sens du tracé)' };
   openModal(`Créer des murs depuis ${what}`, `
-    ${closedObjs.length > 1 ? row('Contours', `<select id="wmMode"><option value="union" selected>Contour commun (union : pas de mur entre deux formes qui se touchent)</option><option value="each">Le contour de chaque forme</option></select>`) : ''}
+    ${closedObjs.length > 1 ? row('Contours', `<select id="wmMode"><option value="rooms" selected>Pièces : contour extérieur + cloisons entre les pièces</option><option value="union">Contour extérieur seulement (pas de mur entre les pièces)</option><option value="each">Le contour de chaque forme, séparément (murs doublés là où elles se touchent)</option></select>`) : ''}
     ${row('Type', `<select id="wmType"><option value="single"${corridorDefault ? '' : ' selected'}>Un mur</option><option value="corridor"${corridorDefault ? ' selected' : ''}>Couloir (deux murs)</option></select>`)}
     <div id="wmSingle">${row('Épaisseur', `<input type="number" id="wmThick" min="0.01" step="0.05" value="${thick}" style="width:80px"><span class="u">${U}</span><button id="wmThickSw" title="Reprendre l’épaisseur du trait">= trait (${swm} ${U})</button>`)}
       ${row('Placement', `<select id="wmAlign">${Object.entries(alignOpts).map(([k, v]) => `<option value="${k}"${k === (anyClosed ? S.wallAlign : 'center') ? ' selected' : ''}>${v}</option>`).join('')}</select>`)}</div>
     <div id="wmCor">${row('Largeur du couloir', `<input type="number" id="wmCorW" min="0.1" step="0.25" value="${swm >= 0.8 ? swm : S.corW}" style="width:80px"><span class="u">${U} entre les murs</span><button id="wmCorSw" title="Reprendre l’épaisseur du trait">= trait (${swm} ${U})</button>`)}
       ${row('Épaisseur des murs', `<input type="number" id="wmCorT" min="0.01" step="0.05" value="${S.wallThick}" style="width:80px"><span class="u">${U}</span>`)}</div>
+    <div id="wmInner">${row('Cloisons', `<input type="number" id="wmInT" min="0.01" step="0.05" placeholder="= murs" style="width:80px"><span class="u">${U} d’épaisseur · vide : comme les murs extérieurs</span>`)}<p class="muted">Une seule cloison, centrée, sur chaque limite partagée entre deux pièces. Une pièce posée sur une autre la découpe (c’est ce qui est visible qui compte). Les bords doivent se toucher (un jeu de quelques centimètres est rattrapé).</p></div>
     ${row('Décalage', `<input type="number" id="wmOff" step="0.25" value="0" style="width:80px"><span class="u">${U} · ${anyClosed ? 'positif = vers l’intérieur' : 'positif = vers la droite'}</span>`)}
     ${row('Hauteur', `<input type="number" id="wmH" min="0" step="0.5" value="${S.wallH}" style="width:80px"><span class="u">${U}</span>`)}
     ${row(single ? 'Tracé d’origine' : 'Formes d’origine', `<label><input type="checkbox" id="wmKeep" ${anyClosed || corridorDefault ? 'checked' : ''}> les garder (sol, repère)</label>`)}
     <p class="muted">${single ? 'Le mur reste un seul objet qui suit le tracé : modifie ses nœuds (outil A) et tout suit.' : 'Tous les murs forment <b>un seul objet</b> (un tracé par contour), modifiable avec l’outil Nœuds.'} Les portes d’un couloir se posent du côté où tu cliques.</p>`, {
     footer: '<button data-close>Annuler</button><button class="primary" id="wmOk">Créer</button>',
     mount: m => {
-      const sync = () => { const c = $('#wmType', m).value === 'corridor'; $('#wmSingle', m).style.display = c ? 'none' : ''; $('#wmCor', m).style.display = c ? '' : 'none'; };
+      const sync = () => {
+        const rooms = $('#wmMode', m)?.value === 'rooms', ty = $('#wmType', m);
+        if (rooms) ty.value = 'single'; ty.disabled = rooms; ty.title = rooms ? 'Le mode Pièces crée des murs simples' : '';
+        const c = ty.value === 'corridor'; $('#wmSingle', m).style.display = c ? 'none' : ''; $('#wmCor', m).style.display = c ? '' : 'none'; $('#wmInner', m).style.display = rooms ? '' : 'none';
+      };
       $('#wmType', m).onchange = () => { sync(); if ($('#wmType', m).value === 'corridor') $('#wmKeep', m).checked = true; }; sync();
+      if ($('#wmMode', m)) $('#wmMode', m).onchange = sync;
       $('#wmThickSw', m).onclick = () => { $('#wmThick', m).value = Math.max(0.01, swm); };
       $('#wmCorSw', m).onclick = () => { $('#wmCorW', m).value = Math.max(0.1, swm); };
       $('#wmOk', m).onclick = () => {
         const num = (sel, d, min) => { const v = parseFloat($(sel, m).value); return isNum(v) && v >= min ? v : d; };
         const cor = $('#wmType', m).value === 'corridor', mode = $('#wmMode', m)?.value || 'each';
-        let parts = [];
-        if (mode === 'union' && closedObjs.length > 1) {
-          let res; try { res = polygonClipping.union(...closedObjs.map(boolPoly)); } catch (e) { toast('Union des contours impossible'); return; }
+        let parts = [], nInner = 0;
+        if (mode === 'rooms' && closedObjs.length > 1) {
+          let R; try { R = roomWallParts(closedObjs); } catch (e) { console.warn(e); toast('Calcul des pièces impossible'); return; }
+          parts.push(...R.outer, ...R.inner); nInner = R.inner.length;
+          for (const o of objs) if (!nodesClosed(o)) parts.push(...contourParts(o));
+        } else if (mode === 'union' && closedObjs.length > 1) {
+          let res; try { res = polygonClipping.union(...snapPolys(closedObjs.map(boolPoly), roomTol())); } catch (e) { toast('Union des contours impossible'); return; }
           for (const poly of res) poly.map(cleanRing).filter(r => r.length >= 3).forEach((r, i) => parts.push({ pts: r, closed: true, ...(i ? { hole: true } : {}) }));
           for (const o of objs) if (!nodesClosed(o)) parts.push(...contourParts(o));
         } else for (const o of objs) parts.push(...contourParts(o));
         if (!parts.length) { toast('Aucun contour exploitable'); return; }
-        parts.sort((a, b) => (a.hole ? 1 : 0) - (b.hole ? 1 : 0));
+        parts.sort((a, b) => (a.hole || a.inner ? 1 : 0) - (b.hole || b.inner ? 1 : 0));
+        const inT = parseFloat($('#wmInT', m)?.value);
+        if (isNum(inT) && inT > 0) for (const p of parts) if (p.inner) p.thick = inT;
         const [first, ...rest] = parts, src = objs[0], L = layerById(src.layer);
         const w = { kind: 'wall', closed: !!first.closed, ...(first.nodes ? { nodes: first.nodes } : { pts: first.pts }), wallH: num('#wmH', S.wallH, 0), style: deep(S.wallStyle) };
         if (rest.length) w.more = rest;
@@ -3448,7 +3542,7 @@ function wallsFromShapes(objs) {
         if (!keep) for (const o of objs) removeObject(o.id);
         closeModal(); S.sel = new Set([w.id]); S.vertexEdit = null; commit();
         const n = partCount(w);
-        toast(`${cor ? 'Couloir' : 'Mur'} créé : un seul objet${n > 1 ? `, ${n} tracés` : ''}`);
+        toast(`${cor ? 'Couloir' : 'Mur'} créé : un seul objet${n > 1 ? `, ${n} tracés` : ''}${nInner ? ` dont ${nInner} cloison${nInner > 1 ? 's' : ''}` : ''}`);
       };
       setTimeout(() => $('#wmOk', m)?.focus(), 30);
     },
@@ -4300,6 +4394,7 @@ function renderPropsTab(b) {
         + row('Disposition', selIn('layout', o.layout === 'corridor' ? 'corridor' : 'single', { single: 'Mur simple', corridor: 'Couloir (deux murs)' }).replace('<select', '<select data-rebuild'))
         + (o.layout === 'corridor' ? row('Largeur du couloir', numIn('corW', o.corW ?? 2, 'min="0.1" step="0.25"') + `<span class="u">${esc(U)} entre les murs</span>`) : '')
         + row(o.layout === 'corridor' ? 'Épaisseur des murs' : 'Épaisseur', numIn('thick', o.thick ?? 0.25, 'min="0.01" step="0.05"') + `<span class="u">${esc(U)}</span>`)
+        + (o.more?.some(p => p.inner) ? row('Épaisseur des cloisons', `<input type="number" id="wallInT" min="0.01" step="0.05" value="${o.more.find(p => p.inner).thick ?? o.thick ?? 0.25}" style="width:80px"><span class="u">${esc(U)} · centrées entre les pièces</span>`) : '')
         + (o.layout === 'corridor' ? '' : row('Placement', selIn('align', o.align || 'center', closed ? { inside: 'À l’intérieur du tracé', center: 'Centré sur le tracé', outside: 'À l’extérieur du tracé' } : { center: 'Centré sur le tracé', inside: 'À droite (sens du tracé)', outside: 'À gauche (sens du tracé)' })))
         + row('Décalage', numIn('offset', o.offset || 0, 'step="0.25"') + `<span class="u">${esc(U)} · ${closed ? '+ vers l’intérieur' : '+ vers la droite'}</span>`)
         + row('Fermé', chkIn('closed', o.closed, 'data-rebuild')) + heightRow(o) + volumeSection(o);
@@ -4322,7 +4417,8 @@ function renderPropsTab(b) {
         return `<div class="opblock">${r}</div>`;
       }).join('') || '<p class="muted">Outil Objet au mur (D) : clic sur le mur pour poser une porte, une fenêtre ou un GPE entre deux nœuds.</p>')
         + (ops.length ? '<p class="muted">La largeur se règle en déplaçant les deux nœuds orange (outil Nœuds, A).</p>' : '');
-      if (multi) h += `<div class="sub">Tracés (${partCount(o)})</div><p class="muted">Ce mur réunit ${partCount(o)} tracés (fusion ou murs extraits d’une sélection). Les réglages ci-dessus s’appliquent à tous ; « Fermé » ne concerne que le premier.</p><div class="btnrow"><button id="wallSplit">Dissocier en ${partCount(o)} murs</button></div>`;
+      const nIn = (o.more || []).filter(p => p.inner).length;
+      if (multi) h += `<div class="sub">Tracés (${partCount(o)})</div><p class="muted">Ce mur réunit ${partCount(o)} tracés${nIn ? `, dont ${nIn} cloison${nIn > 1 ? 's' : ''} entre pièces` : ''} (fusion ou murs extraits d’une sélection). Les réglages ci-dessus s’appliquent à tous${nIn ? ' (les cloisons restent centrées)' : ''} ; « Fermé » ne concerne que le premier.</p><div class="btnrow"><button id="wallSplit">Dissocier en ${partCount(o)} murs</button></div>`;
       h += `<div class="kv"><span>Longueur (tracé)</span><b>${fmtLen(W.total)}</b></div>` + shapeTools(o);
       break;
     }
@@ -4391,7 +4487,7 @@ function renderPropsTab(b) {
   bindFields(b, () => selObjs(), {
     onApply: (k) => {
       const t = selObjs()[0];
-      if (t?.kind === 'wall' && t.more && PART_KEYS.includes(k)) t.more.forEach(p => delete p[k]);
+      if (t?.kind === 'wall' && t.more && PART_KEYS.includes(k)) t.more.forEach(p => { if (!(p.inner && ['thick', 'align', 'offset'].includes(k))) delete p[k]; });
       if (t?.kind === 'wall') { if (k.startsWith('style.')) Object.assign(S.wallStyle, deep(t.style)); if (k === 'thick' && isNum(t.thick)) S.wallThick = t.thick; if (k === 'align') S.wallAlign = t.align; if (k === 'wallH' && isNum(t.wallH)) S.wallH = t.wallH; }
       else if (t?.style && k.startsWith('style.') && !SCREEN_KINDS.has(t.kind) && t.kind !== 'proc' && t.kind !== 'text' && t.kind !== 'image') { if (t.wall) Object.assign(S.wallStyle, { stroke: t.style.stroke, sw: t.style.sw }); else Object.assign(S.toolStyle, deep(t.style)); }
       if (t?.kind === 'proc' && k.startsWith('gen.')) S.procGen = deep(t.gen);
@@ -4414,6 +4510,7 @@ function renderPropsTab(b) {
   $('#toDoor', b)?.addEventListener('click', () => setTool('door'));
   $$('[data-opdel]', b).forEach(x => x.onclick = () => { const [pk, i] = x.dataset.opdel.split(':').map(Number); const n = partRef(o, pk)?.nodes?.[i]; if (n) delete n.op; markObj(o); commit(); });
   $('#wallSplit', b)?.addEventListener('click', () => splitWall(o));
+  $('#wallInT', b)?.addEventListener('change', e => { const v = parseFloat(e.target.value); if (!(v > 0)) return; for (const p of o.more) if (p.inner) { if (v === (o.thick ?? 0.25)) delete p.thick; else p.thick = v; } markObj(o); commit(); });
   $$('select[data-k$=".op.type"]', b).forEach(x => x.addEventListener('change', () => {
     const op = getPath(o, x.dataset.k.replace(/\.type$/, '')); if (!op) return;
     if (op.type === 'door') op.bot = 0; else if (op.type === 'window') { if (!(op.bot > 0)) op.bot = 0.9; if (!isNum(op.top)) op.top = 2.1; }
@@ -4935,7 +5032,7 @@ function helpModal() {
   <h3>Calques et étages</h3><p>Chaque calque a un type (Dessin, Images, Flow, Icônes, Notes) : les outils choisissent automatiquement un calque compatible sur l’étage actif, ou en créent un. Glisse les calques pour les réordonner ; ⚙ permet de changer d’étage, de couleur de flow ou de rendre un calque commun à tous les étages.</p>
   <p>Les <b>étages</b> ont une altitude. « Oignon » affiche l’étage inférieur en transparence ; la vue <b>Isométrique</b> empile les étages ; la vue <b>Hauteurs</b> colore les formes selon leur altitude (étage + hauteur de la forme).</p>
   <h3>Copier un style</h3><p>Sélectionne l’objet modèle et copie-le (<b>Ctrl+C</b> ou 🎨 dans Propriétés), puis sélectionne un ou plusieurs autres objets et fais <b>Ctrl+Maj+V</b> (ou 🖌) : ils prennent son style, sans bouger ni changer de forme. Le style passe entre formes, zones de motif et murs (couleurs, trait, opacité ; entre deux murs aussi l’épaisseur et la hauteur ; entre deux zones de motif le motif entier), entre textes (taille, couleur, gras, contour), entre bulles et liens de flow (couleur, type de lien), entre notes et entre images (opacité). Si le presse-papier contient plusieurs objets, chaque objet sélectionné prend le style de l’objet du même type.</p>
-  <h3>Combiner des formes (booléens)</h3><p>Sélectionne plusieurs formes fermées <b>du même calque</b> : la barre en haut à gauche et le panneau Propriétés proposent <b>Union</b>, <b>Soustraction</b> (les formes du dessus découpent celle du dessous), <b>Intersection</b> et <b>Exclusion</b> (Ctrl+Alt+U / S / I / X). Le résultat garde le style de la forme du dessous ; les courbes deviennent des lignes brisées, et les trous sont gérés. Des <b>murs</b> ne se combinent qu’entre eux : l’union les fusionne en un seul objet qui garde toutes ses portes, fenêtres et GPE (bouton « Dissocier » pour revenir en arrière). « Créer des murs depuis la sélection » fait un seul mur à partir de plusieurs formes, en suivant leur contour commun ou le contour de chacune.</p>
+  <h3>Combiner des formes (booléens)</h3><p>Sélectionne plusieurs formes fermées <b>du même calque</b> : la barre en haut à gauche et le panneau Propriétés proposent <b>Union</b>, <b>Soustraction</b> (les formes du dessus découpent celle du dessous), <b>Intersection</b> et <b>Exclusion</b> (Ctrl+Alt+U / S / I / X). Le résultat garde le style de la forme du dessous ; les courbes deviennent des lignes brisées, et les trous sont gérés. Des <b>murs</b> ne se combinent qu’entre eux : l’union les fusionne en un seul objet qui garde toutes ses portes, fenêtres et GPE (bouton « Dissocier » pour revenir en arrière). « Créer des murs depuis la sélection » fait un seul mur à partir de plusieurs formes : en mode <b>Pièces</b>, un mur sur le contour extérieur et une seule cloison centrée sur chaque limite partagée entre deux pièces (épaisseur des cloisons réglable) ; sinon le contour commun seulement, ou le contour de chaque forme.</p>
   <h3>Changer un objet de calque</h3><p>Glisse l’objet depuis la carte (outil Sélection) et lâche-le sur un calque du panneau, ou glisse-le depuis la liste d’objets d’un calque (▸) vers un autre calque ou entre deux objets. Le champ <b>Calque</b> des Propriétés permet aussi de l’envoyer sur un calque d’un autre étage. Seuls les calques compatibles acceptent l’objet (icônes → calque Icônes, bulles → calque Flow…).</p>
   <h3>Pentes et escaliers</h3><p>Toute forme fermée a un réglage <b>Relief</b> : Plat, Volume, <b>Pente</b> ou <b>Escalier</b>. Règle la hauteur au départ et à l’arrivée, puis oriente la pente en glissant ses poignées <b>bas</b> (blanche) et <b>haut</b> (orange) avec l’outil Sélection. En vue isométrique, la surface est inclinée (ou en marches) avec ses côtés jusqu’au sol ; en vue de dessus, une flèche indique le sens de la montée. L’inclinaison s’affiche en % et en degrés.</p>
   <h3>Flow map</h3><p>Avec l’outil Flow, chaque clic pose une bulle reliée à la précédente. Clique sur une bulle existante pour la relier (deux clics dans les deux sens créent un lien à double sens). Maj+clic repart d’une bulle pour créer une branche. Clic sur un lien : insère une bulle entre deux autres et décale la numérotation. Le panneau Flow liste les étapes, permet de les réordonner, de les décrire et d’exporter le script.</p>
