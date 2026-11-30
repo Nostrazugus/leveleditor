@@ -2121,7 +2121,7 @@ function rampIso(o, ctx) {
 /* ===== Volumes en vue isométrique : murs (bandes) et formes pleines ===== */
 function wallHeight(o) { const h = isNum(o.wallH) ? o.wallH : 3; return S.doc.settings.wallMode === 'low' ? Math.min(h, 0.6) : h; }
 function renderVolumesIso(list) {
-  const st = S.doc.settings, X = S.exporting, F = f1, pieces = [];
+  const st = S.doc.settings, X = S.exporting, F = f1, pieces = [], WS = [];
   const P = pts => pts.map(p => F(p[0]) + ',' + F(p[1])).join(' ');
   const add = (p, v) => [p[0] + v[0], p[1] + v[1]];
   const edge = 'stroke="#000" stroke-opacity=".35" stroke-width="0.8" vector-effect="non-scaling-stroke" stroke-linejoin="round"';
@@ -2151,8 +2151,7 @@ function renderVolumesIso(list) {
       const at = z => unproj(0, -liftOfAlt(base + z));
       const emit = (run, z0, z1) => {
         if (z1 - z0 < 0.01) return;
-        const v0 = at(z0), v1 = at(z1);
-        const [A, B] = wallEdges(run, offs), n = run.pts.length, segs = run.closed ? n : n - 1, segOp = [], segPc = [];
+        const [A, B] = wallEdges(run, offs), n = run.pts.length, segs = run.closed ? n : n - 1;
         for (let i = 0; i < segs; i++) {
           const j = (i + 1) % n, a = run.pts[i], b = run.pts[j];
           const dx = b[0] - a[0], dy = b[1] - a[1], l = Math.hypot(dx, dy) || 1, nl = [-dy / l, dx / l], m = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
@@ -2163,34 +2162,20 @@ function renderVolumesIso(list) {
           const isFront = proj(out[0], out[1])[1] > 0.001;
           const cut = o.wallCut === 'always' || (o.wallCut !== 'never' && st.wallMode === 'cut' && isFront);
           const op = rd((cut ? st.wallCutOp : 1) * baseOp);
-          const sA = offs[0] >= offs[1] ? nl : [-nl[0], -nl[1]], sB = [-sA[0], -sA[1]];
-          const dA = faceDef(o, A[i], A[j], v0, v1, z0, z1, col, sA), dB = faceDef(o, B[i], B[j], v0, v1, z0, z1, col, [-sA[0], -sA[1]]);
-          const fa = { pn: proj(sA[0], sA[1])[1], svg: `${dA.def}<polygon${id} points="${P([add(A[i], v0), add(A[j], v0), add(A[j], v1), add(A[i], v1)])}" fill="${dA.fill}" ${edge}/>` };
-          const fb = { pn: proj(sB[0], sB[1])[1], svg: `${dB.def}<polygon${id} points="${P([add(B[i], v0), add(B[j], v0), add(B[j], v1), add(B[i], v1)])}" fill="${dB.fill}" ${edge}/>` };
-          const [back, frnt] = fa.pn > fb.pn ? [fb, fa] : [fa, fb];
-          let g = '';
-          if (cut && z0 === 0) g += `<polygon${id} points="${P([A[i], A[j], B[j], B[i]].map(p => add(p, vb)))}" fill="${col}" fill-opacity="${rd(0.55 * baseOp)}" ${edge}/>`;
-          g += `<g opacity="${op}">${back.svg}${frnt.svg}<polygon${id} points="${P([A[i], A[j], B[j], B[i]].map(p => add(p, v1)))}" fill="${shade(col, 0.32)}" ${edge}/>`
-            + (z0 > 0 ? `<polygon${id} points="${P([A[i], A[j], B[j], B[i]].map(p => add(p, v0)))}" fill="${shade(col, -0.35)}" ${edge}/>` : '') + `</g>`;
+          let extra = '';
           if (run.gpe && z0 === 0) {
-            const gp = run.gpe, H = wallHeight(o), gb = clamp(gp.bot ?? 0.8, 0, H), gt = clamp(isNum(gp.top) ? gp.top : 1.6, gb, H);
+            const gp = run.gpe, gb = clamp(gp.bot ?? 0.8, 0, H), gt = clamp(isNum(gp.top) ? gp.top : 1.6, gb, H);
             if (gt - gb > 0.01) for (const k of gpeEdges(gp, offs)) {
               const E = k === 0 ? A : B, dirS = Math.sign(offs[k] - offs[1 - k]) || 1, nrm = [nl[0] * dirS, nl[1] * dirS];
               if (proj(nrm[0], nrm[1])[1] <= 0.001) continue;  // face cachée
               const pu = [nrm[0] * 0.8, nrm[1] * 0.8], gv0 = at(gb), gv1 = at(gt);
               const q = [add(add(E[i], pu), gv0), add(add(E[j], pu), gv0), add(add(E[j], pu), gv1), add(add(E[i], pu), gv1)];
               const gs = gp.sw > 0 ? `stroke="${gp.stroke || '#fff'}" stroke-width="${gp.sw}" vector-effect="non-scaling-stroke" stroke-linejoin="round"` : 'stroke="none"';
-              g += `<polygon points="${P(q)}" fill="${gp.fill || '#e8742a'}" ${gs} opacity="${op}" pointer-events="none"/>`;
+              extra += `<polygon points="${P(q)}" fill="${gp.fill || '#e8742a'}" ${gs} opacity="${op}" pointer-events="none"/>`;
             }
           }
-          const pc = { depth: proj(m[0], m[1])[1] + z0 * 1e-4, svg: g, fp: [A[i], A[j], B[j], B[i]], z: [wb + z0, wb + z1] };
-          pieces.push(pc); segPc[i] = pc; segOp[i] = op;
-        }
-        if (!run.closed) for (const [k, show] of [[0, run.capA !== false], [n - 1, run.capB !== false]]) {
-          if (!show) continue;
-          const g = `<polygon${id} points="${P([add(A[k], v0), add(B[k], v0), add(B[k], v1), add(A[k], v1)])}" fill="${shade(col, 0.05)}" ${edge} opacity="${segOp[k ? segs - 1 : 0] ?? rd(baseOp)}"/>`;
-          const host = segPc[k ? segs - 1 : 0];
-          if (host) host.svg += g; else pieces.push({ depth: proj(run.pts[k][0], run.pts[k][1])[1] + 0.01, svg: g, fp: [A[k], B[k]], z: [wb + z0, wb + z1] });
+          // tronçon de mur : prisme posé sur son empreinte (découpée plus bas aux jonctions)
+          WS.push({ o, id, col, edge, baseOp, base, op, cut, z0, z1, za: wb + z0, zb: wb + z1, fp: [A[i], A[j], B[j], B[i]], extra, depth: proj(m[0], m[1])[1] + z0 * 1e-4 });
         }
       };
       for (const run of wallRuns(o, W, true)) emit(run, 0, H);
@@ -2237,7 +2222,72 @@ function renderVolumesIso(list) {
       pieces.push({ depth: proj(cen[0], cen[1])[1], svg: op < 1 ? `<g opacity="${op}">${g}</g>` : g, fp: ring, z: [wb, wb + wallHeight(o)] });
     }
   }
+  // Murs : les tronçons qui se chevauchent aux jonctions sont découpés pour se toucher sans s'interpénétrer
+  trimWallPieces(WS);
+  for (const w of WS) w.polys.forEach((ring, k) => pieces.push(wallPrism(w, ring, k ? '' : w.extra, { P, add, faceDef })));
   return orderPieces(pieces).map(p => p.svg).join('');
+}
+/* Prisme d'un tronçon de mur : faces latérales (arrière si transparent), avant, puis dessus */
+function wallPrism(w, ring, extra, { P, add, faceDef }) {
+  const at = z => unproj(0, -liftOfAlt(w.base + z)), v0 = at(w.z0), v1 = at(w.z1), vb = at(0), n = ring.length;
+  let a2 = 0; for (let i = 0; i < n; i++) { const p = ring[i], q = ring[(i + 1) % n]; a2 += p[0] * q[1] - q[0] * p[1]; }
+  const sg = a2 > 0 ? 1 : -1; let back = '', front = '';
+  for (let i = 0; i < n; i++) {
+    const p = ring[i], q = ring[(i + 1) % n], dx = q[0] - p[0], dy = q[1] - p[1], l = Math.hypot(dx, dy); if (l < 0.05) continue;
+    const nrm = [sg * dy / l, -sg * dx / l], isF = proj(nrm[0], nrm[1])[1] > 0.001;
+    if (!isF && w.op >= 0.999) continue; // face arrière d'un mur opaque : toujours cachée
+    const d = faceDef(w.o, p, q, v0, v1, w.z0, w.z1, w.col, nrm), f = `${d.def}<polygon${w.id} points="${P([add(p, v0), add(q, v0), add(q, v1), add(p, v1)])}" fill="${d.fill}" ${w.edge}/>`;
+    if (isF) front += f; else back += f;
+  }
+  let g = '';
+  if (w.cut && w.z0 === 0) g += `<polygon${w.id} points="${P(ring.map(p => add(p, vb)))}" fill="${w.col}" fill-opacity="${rd(0.55 * w.baseOp)}" ${w.edge}/>`;
+  g += `<g opacity="${w.op}">${back}${front}<polygon${w.id} points="${P(ring.map(p => add(p, v1)))}" fill="${shade(w.col, 0.32)}" ${w.edge}/></g>${extra}`;
+  return { depth: w.depth, svg: g, fp: ring, z: [w.za, w.zb] };
+}
+/* Découpe des tronçons qui s'interpénètrent (jonctions en T, croisements, cloison qui entre dans le mur extérieur).
+   Un tronçon n'est découpé que par un autre qui le contient en hauteur ; on garde la découpe qui laisse
+   une forme convexe (le bout de la cloison plutôt qu'une encoche dans le mur traversant). */
+const TRIM_MEMO = new Map();
+function trimWallPieces(WS) {
+  const pc = polygonClipping;
+  if (TRIM_MEMO.size > 20000) TRIM_MEMO.clear();
+  const keyOf = w => w.za.toFixed(2) + ':' + w.zb.toFixed(2) + ':' + w.polys.map(r => r.map(p => p[0].toFixed(2) + ',' + p[1].toFixed(2)).join(' ')).join('/');
+  const close = r => { const q = r.map(p => [p[0], p[1]]); q.push([r[0][0], r[0][1]]); return q; };
+  const areaOf = rs => rs.reduce((t, r) => t + Math.abs(polyArea(r)), 0);
+  const bbOf = rs => { let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity; for (const r of rs) for (const p of r) { if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0]; if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1]; } return [x0, y0, x1, y1]; };
+  const convex = r => { let sgn = 0; for (let i = 0; i < r.length; i++) { const a = r[i], b = r[(i + 1) % r.length], c = r[(i + 2) % r.length], cr = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]); if (Math.abs(cr) < 1e-6) continue; if (sgn && Math.sign(cr) !== sgn) return false; sgn = Math.sign(cr); } return true; };
+  const separated = (X, Y) => { const A = convexHull(X.polys.flat()), B = convexHull(Y.polys.flat()); if (A.length < 3 || B.length < 3) return true;
+    for (const ax of [...hullAxes(A), ...hullAxes(B)]) { let a0 = Infinity, a1 = -Infinity, b0 = Infinity, b1 = -Infinity;
+      for (const p of A) { const d = p[0] * ax[0] + p[1] * ax[1]; if (d < a0) a0 = d; if (d > a1) a1 = d; }
+      for (const p of B) { const d = p[0] * ax[0] + p[1] * ax[1]; if (d < b0) b0 = d; if (d > b1) b1 = d; }
+      if (a1 <= b0 + 0.05 || b1 <= a0 + 0.05) return true; }
+    return false; };
+  const diff = (X, Y) => pc.difference(X.polys.map(r => [close(r)]), Y.polys.map(r => [close(r)])).map(poly => poly[0].slice(0, -1)).filter(r => r.length >= 3 && Math.abs(polyArea(r)) > 0.2);
+  for (const w of WS) { w.polys = [w.fp]; w.bb = bbOf(w.polys); }
+  for (let i = 0; i < WS.length; i++) for (let j = i + 1; j < WS.length; j++) {
+    const X = WS[i], Y = WS[j]; if (!X.polys.length || !Y.polys.length) continue;
+    const a = X.bb, b = Y.bb; if (a[2] <= b[0] + 0.05 || b[2] <= a[0] + 0.05 || a[3] <= b[1] + 0.05 || b[3] <= a[1] + 0.05) continue;
+    const canX = Y.za <= X.za + 1e-3 && Y.zb >= X.zb - 1e-3, canY = X.za <= Y.za + 1e-3 && X.zb >= Y.zb - 1e-3;
+    if (!canX && !canY) continue;
+    const key = keyOf(X) + '#' + keyOf(Y);
+    let res = TRIM_MEMO.get(key);
+    if (!res) {
+      res = { k: 0 };
+      if (!separated(X, Y)) {
+        let dX = null, dY = null, ok = true;
+        try { if (canX) dX = diff(X, Y); if (canY) dY = diff(Y, X); } catch (e) { ok = false; }
+        const remX = dX ? areaOf(X.polys) - areaOf(dX) : 0, remY = dY ? areaOf(Y.polys) - areaOf(dY) : 0;
+        if (ok && (remX >= 0.3 || remY >= 0.3)) {
+          const score = d => d === null ? Infinity : (d.every(convex) ? 0 : 1e6) + d.length * 1e3 + d.reduce((t, r) => t + r.length, 0);
+          res = score(dX) <= score(dY) ? { k: 1, polys: dX } : { k: 2, polys: dY };
+        }
+      }
+      TRIM_MEMO.set(key, res);
+    }
+    if (!res.k) continue;
+    const T = res.k === 1 ? X : Y;
+    T.polys = res.polys; T.bb = bbOf(res.polys);
+  }
 }
 /* ===== Tri des volumes par occultation =====
    Deux volumes qui se chevauchent à l'écran : si leurs empreintes au sol sont séparées par une droite,
