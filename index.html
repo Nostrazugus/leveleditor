@@ -290,11 +290,11 @@ header>#saveState{flex-shrink:1;min-width:0;overflow:hidden;text-overflow:ellips
 #sideOpen{position:absolute;right:0;top:50%;transform:translateY(-50%);background:var(--panel2);border:1px solid var(--line);border-right:none;border-radius:6px 0 0 6px;padding:10px 4px;cursor:pointer;color:var(--muted);z-index:5}
 #sideOpen:hover{color:var(--text);background:var(--panel3)}
 /* panneaux flottants */
-.floatpan{position:absolute;right:10px;top:46px;width:270px;max-height:calc(100% - 60px);display:flex;flex-direction:column;background:rgba(34,38,45,.97);border:1px solid var(--line);border-radius:10px;box-shadow:0 6px 24px #0008;z-index:6}
+.floatpan{position:absolute;right:10px;top:46px;width:290px;max-height:calc(100% - 60px);display:flex;flex-direction:column;background:rgba(34,38,45,.97);border:1px solid var(--line);border-radius:10px;box-shadow:0 6px 24px #0008;z-index:6}
 .floatpan[hidden]{display:none}
-.floatpan .fph{display:flex;align-items:center;gap:6px;padding:7px 8px 7px 12px;border-bottom:1px solid var(--line)}
+.floatpan .fph{display:flex;align-items:center;gap:6px;padding:8px 8px 8px 14px;border-bottom:1px solid var(--line)}
 .floatpan .fpx{background:transparent;border:none;padding:0 6px;color:var(--muted)}
-.floatpan .fpb{overflow-y:auto;min-height:0;padding-bottom:6px}
+.floatpan .fpb{overflow-y:auto;min-height:0;padding:10px 14px 12px}
 #floatIcons.half{max-height:calc(56% - 56px)}
 #floatFlow.half{top:auto;bottom:10px;max-height:40%}
 #floatBtns{position:absolute;right:10px;top:10px;display:flex;gap:6px;z-index:4}
@@ -364,6 +364,8 @@ body.ui-basic .adv{display:none!important}
 .psec.sub2{border-top:none;margin:2px 8px 0 18px}
 .psec.sub2>summary{padding:5px 4px;font-size:10.5px}
 .psec.sub2 .psb{padding-bottom:2px}
+.floatpan .row>label{width:56px}
+.floatpan .row .ctl>select{min-width:0}
 
 </style>
 </head>
