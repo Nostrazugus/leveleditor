@@ -367,6 +367,17 @@ body.ui-basic .adv{display:none!important}
 .floatpan .row>label{width:56px}
 .floatpan .row .ctl>select{min-width:0}
 
+/* Hauteurs par points */
+.nzb rect{fill:#123a6b;stroke:#fff;stroke-width:1.2}.nzb path{fill:#ffd166}.nzb text{font:700 11px system-ui,sans-serif;fill:#fff}
+.hpt{cursor:move}
+.hpt circle{fill:#fff;stroke:#123a6b;stroke-width:2}
+.hpt.on circle{fill:#e8742a;stroke:#fff}
+.hpt text{font:700 11px var(--font,system-ui);fill:#123a6b;stroke:#fff;stroke-width:3px;paint-order:stroke}
+#stage.hptadd{cursor:crosshair}
+.outrow.on{background:rgba(232,116,42,.2);border-radius:4px;box-shadow:inset 3px 0 0 #e8742a}
+
+#stage[data-tool=road],#stage[data-tool=cross],#stage[data-tool=roundabout]{cursor:crosshair}
+
 </style>
 </head>
 <body>
@@ -572,7 +583,7 @@ const RAMP = ['#2c7bb6', '#00a6ca', '#00ccbc', '#90eb9d', '#ffff8c', '#f9d057', 
 const SCREEN_KINDS = new Set(['bubble', 'icon', 'note', 'link']);
 const PT_KINDS = new Set(['poly', 'free', 'proc']);
 const BOX_KINDS = new Set(['rect', 'ellipse', 'image']);
-const KIND_LABEL = { wall: 'Mur', rect: 'Rectangle', ellipse: 'Ellipse', poly: 'Ligne / polygone', path: 'Courbe de Bézier', free: 'Tracé libre', text: 'Texte', image: 'Image', proc: 'Zone procédurale', bubble: 'Bulle de flow', link: 'Lien de flow', icon: 'Icône', note: 'Note' };
+const KIND_LABEL = { wall: 'Mur', road: 'Route', junction: 'Carrefour', rect: 'Rectangle', ellipse: 'Ellipse', poly: 'Ligne / polygone', path: 'Courbe de Bézier', free: 'Tracé libre', text: 'Texte', image: 'Image', proc: 'Zone procédurale', bubble: 'Bulle de flow', link: 'Lien de flow', icon: 'Icône', note: 'Note' };
 
 /* ===== Bibliothèque par défaut ===== */
 function defaultLibrary() {
@@ -814,7 +825,7 @@ function rotPt(p, c, deg) {
   return [c[0] + dx * cs - dy * sn, c[1] + dx * sn + dy * cs];
 }
 /* ===== Nœuds de Bézier ===== */
-const NODE_KINDS = new Set(['rect', 'ellipse', 'poly', 'path', 'free', 'proc', 'wall']);
+const NODE_KINDS = new Set(['rect', 'ellipse', 'poly', 'path', 'free', 'proc', 'wall', 'road']);
 const cornerNode = p => ({ x: p[0], y: p[1], ix: p[0], iy: p[1], ox: p[0], oy: p[1] });
 function smoothNodesFrom(pts, closed) {
   const n = pts.length;
@@ -847,7 +858,7 @@ function ensureNodes(o) {
   if (o.nodes) return o;
   const nodes = deep(shapeNodes(o)).map(n => { for (const k in n) n[k] = f1(n[k]); return n; });
   const closed = nodesClosed(o);
-  if (o.kind === 'proc' || o.kind === 'wall') { delete o.pts; o.nodes = nodes; return o; }
+  if (o.kind === 'proc' || o.kind === 'wall' || o.kind === 'road') { delete o.pts; o.nodes = nodes; return o; }
   delete o.pts; delete o.cx; delete o.cy; delete o.w; delete o.h; delete o.rot;
   if (o.style) delete o.style.rx;
   o.kind = 'path'; o.nodes = nodes; o.closed = closed;
@@ -877,6 +888,9 @@ function geomPts(o) {
   return o.pts || [];
 }
 /* Point de la courbe le plus proche (en écran) : segment i, paramètre t */
+/* Paramètre « linéaire » d'un tronçon droit (splitNodes coupe les tronçons droits en interpolation linéaire) */
+function segIsStraight(a, b) { return a.ox === a.x && a.oy === a.y && b.ix === b.x && b.iy === b.y; }
+function linParam(a, b, t) { if (!segIsStraight(a, b)) return t; const p = cubicAt(a, b, t), dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy; return l2 ? clamp(((p[0] - a.x) * dx + (p[1] - a.y) * dy) / l2, 0, 1) : t; }
 function nearestOnNodes(nodes, closed, sp, toScreen) {
   const n = nodes.length, segs = closed ? n : n - 1; let best = { d: Infinity, i: -1, t: 0 };
   for (let i = 0; i < segs; i++) {
@@ -888,6 +902,7 @@ function nearestOnNodes(nodes, closed, sp, toScreen) {
       prev = p;
     }
   }
+  if (best.i >= 0) best.t = linParam(nodes[best.i], nodes[(best.i + 1) % n], best.t);
   return best;
 }
 /* Ajoute un nœud sur la courbe sans la déformer (de Casteljau) */
@@ -1208,6 +1223,7 @@ function diffNow() {
 const patchEmpty = p => !p.o.length && !p.m;
 function applyToBaseline(p) { for (const [id, , a] of p.o) { if (a === null) H.B.objs.delete(id); else H.B.objs.set(id, a); } if (p.m) H.B.meta = p.m[1]; }
 function commit(opts = {}) {
+  validateJunctions();
   const p = diffNow();
   if (!patchEmpty(p)) { H.undo.push(p); if (H.undo.length > 200) H.undo.shift(); H.redo = []; applyToBaseline(p); scheduleAutosave(); cloudPush(p); }
   afterChange(opts);
@@ -1943,7 +1959,7 @@ const layerNodes = new Map();
 const volNodes = new Map();
 const isWorldLayer = L => L.type === 'draw' || L.type === 'images';
 function volKey(L) { return L.floor || S.doc.settings.activeFloor; }
-function isVolObj(o) { return isIso() && (!!slopeOf(o) || (isVolume(o) && wallHeight(o) > 0)); }
+function isVolObj(o) { return isIso() && (!!slopeOf(o) || !!terrainOf(o) || (isVolume(o) && wallHeight(o) > 0)); }
 function renderSeq() {
   const order = renderOrder(); if (!isIso()) return order.map(L => ({ L }));
   const last = new Map(); order.forEach((L, i) => { if (isWorldLayer(L)) last.set(volKey(L), i); });
@@ -2055,8 +2071,8 @@ function gridString() {
 function isClosed(o) { return o.kind === 'rect' || o.kind === 'ellipse' || o.kind === 'proc' || ((o.kind === 'poly' || o.kind === 'path' || o.kind === 'free') && o.closed); }
 function wallFill(o) { return S.doc.settings.heightView ? heightColor(objTopAlt(o)) : (o.style?.fill || '#4a4f58'); }
 /* Altitude absolue du sol et du sommet d'un objet (étage + hauteur au sol + hauteur du volume) */
-function objBaseAlt(o) { const sl = slopeOf(o); return floorAlt(layerById(o.layer)?.floor) + (sl ? Math.min(sl.h0 ?? 0, sl.h1 ?? 2) : (o.elev || 0)); }
-function objTopAlt(o) { const sl = slopeOf(o); if (sl) return floorAlt(layerById(o.layer)?.floor) + Math.max(sl.h0 ?? 0, sl.h1 ?? 2); return objBaseAlt(o) + (isVolume(o) ? (isNum(o.wallH) ? o.wallH : 3) : 0); }
+function objBaseAlt(o) { const tr = terrainOf(o) && terrainRange(o); if (tr) return floorAlt(layerById(o.layer)?.floor) + tr[0]; if (hasPathZ(o) && !o.closed) return floorAlt(layerById(o.layer)?.floor) + pathZRange(o)[0]; const sl = slopeOf(o); return floorAlt(layerById(o.layer)?.floor) + (sl ? Math.min(sl.h0 ?? 0, sl.h1 ?? 2) : (o.elev || 0)); }
+function objTopAlt(o) { const tr = terrainOf(o) && terrainRange(o); if (tr) return floorAlt(layerById(o.layer)?.floor) + tr[1]; if (hasPathZ(o) && !o.closed) return floorAlt(layerById(o.layer)?.floor) + pathZRange(o)[1]; const sl = slopeOf(o); if (sl) return floorAlt(layerById(o.layer)?.floor) + Math.max(sl.h0 ?? 0, sl.h1 ?? 2); return objBaseAlt(o) + (isVolume(o) ? (isNum(o.wallH) ? o.wallH : 3) : 0); }
 /* Dégradé de la vue hauteurs le long d'une pente (paliers nets pour un escalier) */
 function slopeGradId(o) { return 'sg' + o.id + (S.exporting ? 'x' : ''); }
 function slopeGradDef(o) {
@@ -2145,7 +2161,7 @@ function objWorld(o) {
     case 'rect': out = `<rect${id} x="${F(o.cx - o.w / 2)}" y="${F(o.cy - o.h / 2)}" width="${F(o.w)}" height="${F(o.h)}" rx="${s.rx || 0}"${rot} fill="${fillOf(o)}" ${strokeAttrs(s)}${op} pointer-events="all"/>`; break;
     case 'ellipse': out = `<ellipse${id} cx="${F(o.cx)}" cy="${F(o.cy)}" rx="${F(o.w / 2)}" ry="${F(o.h / 2)}"${rot} fill="${fillOf(o)}" ${strokeAttrs(s)}${op} pointer-events="all"/>`; break;
     case 'poly': case 'free': case 'path': {
-      const d = o.kind === 'path' ? bezD(o.nodes, o.closed) : o.kind === 'free' ? smoothD(o.pts, o.closed) : `M${ptsStr(o.pts).replace(/ /g, 'L')}${o.closed ? 'Z' : ''}`;
+      const d = liftedPathD(o) || (o.kind === 'path' ? bezD(o.nodes, o.closed) : o.kind === 'free' ? smoothD(o.pts, o.closed) : `M${ptsStr(o.pts).replace(/ /g, 'L')}${o.closed ? 'Z' : ''}`);
       const hd = isClosed(o) ? holesD(o) : '';
       out = `<path${id} d="${d}${hd}"${hd ? ' fill-rule="evenodd"' : ''} fill="${fillOf(o)}" ${strokeAttrs(s)}${op}${isClosed(o) ? ' pointer-events="all"' : ''}/>`;
       if (!isClosed(o)) out += hit(`<path d="${d}" fill="none" stroke="transparent" stroke-width="14" vector-effect="non-scaling-stroke"/>`);
@@ -2166,6 +2182,8 @@ function objWorld(o) {
       out = op ? `<g${op}>${g}</g>` : g;
       break;
     }
+    case 'road': out = roadSVG(o, id, X); break;
+    case 'junction': out = junctionSVG(o, id, X); break;
     case 'proc': {
       const D = 'M' + ptsStr(geomPts(o)).replace(/ /g, 'L') + 'Z' + holesD(o), cid = 'cp' + o.id + (X ? 'x' : '');
       if (S.doc.settings.heightView) {
@@ -2227,7 +2245,7 @@ function renderWorld(L) {
     const o = obj(id); if (!o || isVolObj(o)) continue;
     const k = gk(o);
     if (k && groups.get(k).length > 1) { if (!done.has(k)) { done.add(k); h += wallGroupTop(groups.get(k)); } continue; }
-    h += objWorld(o) + (slopeOf(o) ? slopeMark(o) : '');
+    h += objWorld(o) + (slopeOf(o) ? slopeMark(o) : '') + (terrainOf(o) ? terrainTop(o) : '');
   }
   return h;
 }
@@ -2311,6 +2329,7 @@ function renderVolumesIso(list) {
     const col = st.heightView ? heightColor(objTopAlt(o)) : o.kind === 'wall' ? wallFill(o) : s.fillMode && s.fillMode !== 'none' ? s.fill : (s.stroke || '#9aa3ad');
     const edge = s.sw > 0 && s.stroke && s.stroke !== 'none' ? `stroke="${s.stroke}" stroke-width="${rd(Math.max(0.6, Math.min(s.sw, 3)))}" vector-effect="non-scaling-stroke" stroke-linejoin="round"` : 'stroke="none"';
     const capStroke = s.sw > 0 && s.stroke && s.stroke !== 'none' ? `stroke="${s.stroke}" stroke-width="${s.sw}" stroke-linejoin="round"` : edge;
+    if (terrainOf(o)) { const pc = terrainIso(o, { P, faceFill, id, baseOp, st }); if (pc) pieces.push(pc); continue; }
     if (slopeOf(o)) { const pc = rampIso(o, { P, add, edge, faceFill, id, baseOp, st }); if (pc) pieces.push(pc); continue; }
     const wb = o.elev || 0;
     if (o.kind === 'wall') { const oW = o; for (const o of wallSides(oW)) {
@@ -2646,6 +2665,8 @@ function objWorldCorners(o) {
     case 'proc': return geomPts(o);
     case 'wall': return wallSides(o).flatMap(v => { const W = wallLine(v); if (W.pts.length < 2) return W.pts; const r = { pts: W.closed ? W.pts.slice(0, -1) : W.pts, closed: W.closed }; if (!W.closed) [r.pre, r.post] = wallJoinPts(v); const [A, B] = wallEdges(r, wallOffsets(v, W)); return [...A, ...B]; });
     case 'path': return o.nodes.flatMap(n => [[n.x, n.y], [n.ix, n.iy], [n.ox, n.oy]]);
+    case 'road': return roadFootprint(o);
+    case 'junction': return junctionCorners(o);
     case 'link': { const a = obj(o.from), b = obj(o.to); return [a && [a.x, a.y], ...(o.wps || []), b && [b.x, b.y]].filter(Boolean); }
     default: return [[o.x, o.y]];
   }
@@ -2666,6 +2687,7 @@ const ACC = '#2f8cff';
 function hdl(x, y, h, oid) { return `<rect class="hdl h-${h}" data-h="${h}" data-hoid="${oid}" x="${f1(x - 4.5)}" y="${f1(y - 4.5)}" width="9" height="9"/>`; }
 function selOverlay(o, single) {
   const F = f1; let s = '';
+  if (o.kind === 'junction') return junctionSel(o);
   if (o.kind === 'link') {
     const pts = linkScreenPts(o); if (!pts) return '';
     s += `<path d="M${pts.map(p => F(p[0]) + ',' + F(p[1])).join('L')}" fill="none" stroke="${ACC}" stroke-opacity=".35" stroke-width="9" stroke-linecap="round" pointer-events="none"/>`;
@@ -2780,6 +2802,7 @@ function overlayString() {
   s += multiHandles();
   s += rotateHandle();
   s += slopeHandles();
+  s += terrainHandles() + nodeZOverlay();
   s += guideOverlay(S.guideVis);
   s += peersOverlay();
   if (S.tool === 'flow' && S.flowCur && obj(S.flowCur) && S.mode === 'edit') {
@@ -2799,6 +2822,7 @@ function legendEntries() {
   for (const t of d.library.types) if (used.has(t.id)) out.push({ key: 'icon:' + t.id, label: t.name, kind: 'icon', type: t });
   const opTypes = new Set(); for (const L of shown) if (L.type === 'draw') for (const id of L.items) { const o = obj(id); if (o?.kind === 'wall') for (const it of wallOps(o)) opTypes.add(opType(it.op)); }
   for (const ty of ['door', 'window', 'gpe']) if (opTypes.has(ty)) out.push({ key: 'op:' + ty, label: OP_TYPE[ty].l, kind: 'op', ty, color: OP_TYPE[ty].c });
+  out.push(...roadLegendEntries(shown));
   const flows = shown.filter(L => L.type === 'flow' && L.order.length);
   flows.forEach(L => out.push({ key: 'flow:' + L.id, label: flows.length > 1 ? L.name : 'Étapes du parcours', kind: 'bubble', color: L.color }));
   const ls = new Set(); let both = false;
@@ -2824,6 +2848,7 @@ function legendSymbol(e) {
       : e.ty === 'window' ? `<rect x="-13" y="-3" width="26" height="6" fill="#dcecfa" stroke="${e.color}"/><path d="M-13,-1H13M-13,1H13" stroke="${e.color}" stroke-width=".7"/>`
       : `<rect x="-13" y="-3" width="26" height="6" fill="#4a4f58"/><rect x="-13" y="-5" width="26" height="2.5" fill="${e.color}"/>`;
     case 'ramp': return `<rect x="-13" y="-6" width="26" height="12" rx="2" fill="url(#rampG)"/>`;
+    case 'road': case 'cross': return roadLegendSymbol(e);
     default: return `<rect x="-9" y="-7" width="18" height="14" rx="2" fill="${e.color}" stroke="#0003"/>`;
   }
 }
@@ -2888,6 +2913,9 @@ const TOOLS = [
   { id: 'polyline', key: 'l', label: 'Ligne brisée', g: 1, layer: 'draw', ico: '<path d="M3 15l4-8 5 6 5-9"/>' },
   { id: 'wall', key: 'w', label: 'Mur', g: 1, layer: 'draw', ico: '<path d="M4 16V5h12v7" stroke-width="3.4" stroke-linecap="square"/>' },
   { id: 'door', key: 'd', label: 'Objet au mur : porte, fenêtre, GPE', g: 1, layer: 'draw', ico: '<path d="M2.5 15h4M13.5 15h4" stroke-width="3.2" stroke-linecap="square"/><path d="M6.5 15A7 7 0 0 1 13.5 8V15" stroke-dasharray="2 2"/>' },
+  { id: 'road', key: 'u', label: 'Route', g: 1, layer: 'draw', ico: '<path d="M6.5 18L8.6 2M13.5 18L11.4 2"/><path d="M10 17.5v-2.6M10 11.4V8.8M10 5.4V3" stroke-width="1.3"/>' },
+  { id: 'cross', key: 'x', label: 'Passage piéton', g: 1, layer: 'draw', ico: '<rect x="2.5" y="3" width="15" height="14" rx="1" stroke-width="1.2"/><path d="M5.5 6.5h9M5.5 10h9M5.5 13.5h9" stroke-width="2"/>' },
+  { id: 'roundabout', key: 'g', label: 'Rond-point', g: 1, layer: 'draw', ico: '<circle cx="10" cy="10" r="7.2"/><circle cx="10" cy="10" r="3" stroke-width="1.3"/><path d="M10 2.8V1M10 19v-1.8M2.8 10H1M19 10h-1.8" stroke-width="1.4"/>' },
   { id: 'pen', key: 'b', label: 'Courbe de Bézier', g: 1, layer: 'draw', ico: '<path d="M4 16C5 8 11 5 16 4"/><path d="M2 11l5 0" stroke-width="1.2"/><circle cx="4" cy="16" r="1.7" fill="currentColor"/><circle cx="16" cy="4" r="1.7" fill="currentColor"/>' },
   { id: 'free', key: 'f', label: 'Main levée', g: 1, layer: 'draw', ico: '<path d="M3 13c2-5 4 2 6-3s3-5 5-1 2 3 3 1"/>' },
   { id: 'text', key: 't', label: 'Texte', g: 1, layer: 'draw', ico: '<path d="M4 5h12M10 5v11M7.5 16h5"/>' },
@@ -2907,6 +2935,9 @@ const HINTS = {
   polygon: 'Clic : ajouter un point · Clic sur le 1er point, Entrée ou double-clic : fermer · Retour arrière : retirer le dernier point',
   polyline: 'Clic : ajouter un point · Entrée, double-clic ou clic droit : terminer · Maj : angles à 45°',
   wall: 'Trace la ligne d’un mur (bande épaisse) · Clic sur le 1er point : boucle fermée · Entrée ou double-clic : terminer',
+  road: 'Trace l’axe de la route · clic : point · Entrée, double-clic ou clic droit : terminer · clic sur le 1er point : boucle · Maj : angles à 45°',
+  cross: 'Clic sur une route : pose un passage piéton entre deux nouveaux nœuds · largeur : déplace ces nœuds avec l’outil A · Alt+clic : retirer',
+  roundabout: 'Clic sur une route : rond-point posé dessus · clic sur un carrefour : le transformer · clic dans le vide : rond-point seul (les routes tracées jusqu’à lui s’y rattachent)',
   door: 'Clic sur un mur : pose une porte, une fenêtre ou un GPE (choix dans la barre) entre deux nouveaux nœuds · largeur : déplace ces nœuds avec l’outil A · Alt+clic : retirer',
   pen: 'Clic : point d’angle · Clic-glisser : point courbe · Clic sur le 1er point : fermer · Entrée : terminer',
   free: 'Glisser pour dessiner à main levée (revenir au départ ferme la forme)',
@@ -3011,7 +3042,9 @@ function onDown(e) {
     case 'node': return downNode(e, sp, hi, o);
     case 'door': return downDoor(e, sp, hi, o);
     case 'rect': case 'ellipse': return downBox(sp);
-    case 'polygon': case 'polyline': case 'wall': case 'proc': return downPoly(sp);
+    case 'polygon': case 'polyline': case 'wall': case 'road': case 'proc': return downPoly(sp);
+    case 'cross': return downCross(e, sp, hi, o);
+    case 'roundabout': return downRoundabout(e, sp, hi, o);
     case 'pen': return downPen(sp);
     case 'free': return downFree(sp);
     case 'text': return downText(sp, o);
@@ -3037,6 +3070,7 @@ function startPan(sp) { S.drag = { type: 'pan', sp, v0: { ...S.view } }; $('#sta
 
 function downSelect(e, sp, hi, o) {
   if (S.mode === 'edit') {
+    if (terrainDown(e, sp)) return;
     if (hi.sh && obj(hi.sh.oid)) { S.drag = { type: 'slopeh', id: hi.sh.oid, i: hi.sh.i }; return; }
     if (hi.rot) { startRotate(sp); return; }
     if (hi.lc && obj(hi.lc.oid)) { S.drag = { type: 'lctrl', id: hi.lc.oid, i: hi.lc.i }; return; }
@@ -3104,6 +3138,7 @@ function rotateObj(o, O, c, deg) {
   else if (O.nodes) o.nodes = O.nodes.map(n => { const a = R([n.x, n.y]), i = R([n.ix, n.iy]), q = R([n.ox, n.oy]); return { ...n, x: a[0], y: a[1], ix: i[0], iy: i[1], ox: q[0], oy: q[1] }; });
   else if (O.x !== undefined) [o.x, o.y] = R([O.x, O.y]);
   if (O.slope?.a) o.slope = { ...O.slope, a: R(O.slope.a), b: R(O.slope.b) };
+  mapTerrain(o, O, R);
   mapExtras(o, O, p => rotPt(p, c, deg));
 }
 function dragRotate(d, sp, e) {
@@ -3130,6 +3165,7 @@ function refPoint(O) {
 function translateObj(o, O, dx, dy) {
   mapExtras(o, O, p => [p[0] + dx, p[1] + dy]);
   if (O.slope?.a) o.slope = { ...O.slope, a: [f1(O.slope.a[0] + dx), f1(O.slope.a[1] + dy)], b: [f1(O.slope.b[0] + dx), f1(O.slope.b[1] + dy)] };
+  mapTerrain(o, O, p => [p[0] + dx, p[1] + dy]);
   if (O.cx !== undefined) { o.cx = f1(O.cx + dx); o.cy = f1(O.cy + dy); }
   else if (O.pts) o.pts = O.pts.map(p => [f1(p[0] + dx), f1(p[1] + dy)]);
   else if (O.nodes) o.nodes = O.nodes.map(n => ({ ...n, x: n.x + dx, y: n.y + dy, ix: n.ix + dx, iy: n.iy + dy, ox: n.ox + dx, oy: n.oy + dy }));
@@ -3142,7 +3178,7 @@ function startMove(sp) {
   const moving = new Set(ids);
   for (const o of Object.values(S.doc.objects)) if (o.kind === 'link' && moving.has(o.from) && moving.has(o.to) && (o.wps?.length || o.ctrl)) ids.push(o.id);
   if (!ids.length) return;
-  S.drag = { type: 'move', sp, ids, orig: ids.map(id => deep(obj(id))), moved: false };
+  S.drag = { type: 'move', sp, ids, orig: ids.map(id => deep(obj(id))), moved: false }; junctionMoveStart(ids);
   if (S.guidesOn && !isIso()) { const objs = ids.map(obj).filter(o => o.kind !== 'link'); S.drag.mbox = unionBox(objs.map(worldBox)); S.drag.cands = guideCands(ids); }
 }
 function dragMove(d, sp) {
@@ -3156,6 +3192,7 @@ function dragMove(d, sp) {
   if (d.mbox && guidesOn()) { const g = guideMove(d.mbox, dx, dy, gdx, gdy, d.cands); dx = g.dx; dy = g.dy; S.guideVis = g.vis; }
   else { dx = gdx; dy = gdy; S.guideVis = null; }
   d.ids.forEach((id, i) => { const o = obj(id); if (o) { translateObj(o, d.orig[i], dx, dy); markObj(o); } });
+  junctionFollow(d.ids);
   scheduleRender();
 }
 
@@ -3180,6 +3217,7 @@ function dragResize(d, sp, e) {
       const mapL = p => { const q = rotPt(p, [O.cx, O.cy], -(O.rot || 0)), lx = q[0] - O.cx, ly = q[1] - O.cy; return rotPt([O.cx + x0 + (lx + O.w / 2) / (O.w || 1) * (x1 - x0), O.cy + y0 + (ly + O.h / 2) / (O.h || 1) * (y1 - y0)], [O.cx, O.cy], O.rot || 0).map(f1); };
       o.slope = { ...O.slope, a: mapL(O.slope.a), b: mapL(O.slope.b) };
     }
+    if (O.terrain?.pts) { const mapT = p => { const q = rotPt(p, [O.cx, O.cy], -(O.rot || 0)), lx = q[0] - O.cx, ly = q[1] - O.cy; return rotPt([O.cx + x0 + (lx + O.w / 2) / (O.w || 1) * (x1 - x0), O.cy + y0 + (ly + O.h / 2) / (O.h || 1) * (y1 - y0)], [O.cx, O.cy], O.rot || 0); }; mapTerrain(o, O, mapT); }
     o.cx = f1(O.cx + ncx * Math.cos(rr) - ncy * Math.sin(rr)); o.cy = f1(O.cy + ncx * Math.sin(rr) + ncy * Math.cos(rr));
     o.w = f1(x1 - x0); o.h = f1(y1 - y0);
   } else {
@@ -3197,6 +3235,7 @@ function dragResize(d, sp, e) {
     if (O.pts) o.pts = O.pts.map(p => M(p[0], p[1]).map(f1));
     if (O.nodes) o.nodes = O.nodes.map(n => { const a = M(n.x, n.y), i = M(n.ix, n.iy), q = M(n.ox, n.oy); return { ...n, x: a[0], y: a[1], ix: i[0], iy: i[1], ox: q[0], oy: q[1] }; });
     if (O.slope?.a) o.slope = { ...O.slope, a: M(...O.slope.a).map(f1), b: M(...O.slope.b).map(f1) };
+    mapTerrain(o, O, p => M(...p));
     mapExtras(o, O, p => M(p[0], p[1]));
   }
   markObj(o); scheduleRender();
@@ -3265,6 +3304,7 @@ function downPoly(sp) {
     const t = S.tool;
     const o = t === 'proc'
       ? addObject({ kind: 'proc', pts: [w], gen: deep(S.procGen), style: { stroke: shade(S.procGen.bg, -0.35), sw: 1.5, fill: '#000', fillMode: 'none', dash: 'solid', opacity: 1 } }, L.id)
+      : t === 'road' ? addObject({ kind: 'road', pts: [w], closed: false, ...newRoadProps() }, L.id)
       : t === 'wall' ? addObject({ kind: 'wall', pts: [w], closed: false, thick: S.wallThick, align: 'center', wallH: S.wallH, style: deep(S.wallStyle), ...(S.wallLayout === 'corridor' ? { layout: 'corridor', corW: S.corW } : {}) }, L.id)
       : addObject({ kind: 'poly', pts: [w], closed: false, style: deep(S.toolStyle) }, L.id);
     S.draft = { id: o.id, tool: t, lift }; S.sel = new Set([o.id]); scheduleRender(); return;
@@ -3291,6 +3331,7 @@ function finishDraft() {
     o.nodes = o.nodes.filter((n, i, a) => i === 0 || Math.hypot(n.x - a[i - 1].x, n.y - a[i - 1].y) > 0.01);
     if (o.nodes.length < 2) { removeObject(o.id); commit(); return; }
   }
+  if (o.kind === 'road') roadAutoAttach(o);
   S.sel = new Set([o.id]); commit();
 }
 function cancelDraft() { const d = S.draft; S.draft = null; if (d && obj(d.id)) { removeObject(d.id); S.sel.clear(); scheduleRender(); refreshProps(); } }
@@ -3419,6 +3460,7 @@ function onMove(e) {
     case 'mresize': dragMResize(d, sp, e); break;
     case 'nmarquee': S.marquee = [d.sp[0], d.sp[1], sp[0], sp[1]]; scheduleRender(); break;
     case 'rotate': dragRotate(d, sp, e); break;
+    case 'hpt': terrainDrag(d, sp); break;
     case 'slopeh': {
       const o = obj(d.id), sl = o?.slope; if (!sl) break;
       const w = snap(S2W(sp[0], sp[1], layerLift(layerById(o.layer)) + liftOfAlt(d.i ? (sl.h1 ?? 2) : (sl.h0 ?? 0))));
@@ -3467,10 +3509,11 @@ function onUp(e) {
     case 'move': {
       const r = d.moved ? panelDropRow(e) : null; $$('.lrow.dropin').forEach(x => x.classList.remove('dropin'));
       if (r) { d.ids.forEach((id, i) => { const o = obj(id); if (o) { translateObj(o, d.orig[i], 0, 0); markObj(o); } }); moveObjsToLayer(d.ids, r.dataset.lid); break; }
-      if (d.moved) commit(); else refreshProps(); break;
+      if (d.moved) { junctionMoveEnd(d.ids); commit(); } else refreshProps(); break;
     }
     case 'flowpress': upFlowPress(d); break;
-    case 'resize': case 'mresize': case 'vertex': case 'bezh': case 'wp': case 'rotate': case 'lctrl': case 'slopeh': commit(); refreshProps(); break;
+    case 'vertex': if (d.keys) roadEndDropped(obj(d.id), d.keys); commit(); refreshProps(); break;
+    case 'resize': case 'mresize': case 'bezh': case 'wp': case 'rotate': case 'lctrl': case 'slopeh': case 'hpt': commit(); refreshProps(); break;
     case 'nmarquee': {
       const [a, b, c, dd] = S.marquee; S.marquee = null;
       const r = [Math.min(a, c), Math.min(b, dd), Math.max(a, c), Math.max(b, dd)], o = obj(S.vertexEdit), ns = nodeSelKeys();
@@ -3844,8 +3887,8 @@ function bindBoolPanel(b) {
 
 /* ===== Copier / coller le style (Ctrl+C puis Ctrl+Maj+V) ===== */
 /* Familles : le style ne passe qu'entre objets de la même famille */
-const STYLE_GROUP = { rect: 'g', ellipse: 'g', poly: 'g', path: 'g', free: 'g', proc: 'g', wall: 'g', text: 'text', image: 'image', bubble: 'flow', link: 'flow', note: 'note' };
-const STYLE_GROUP_LABEL = { g: 'forme ou mur', text: 'texte', image: 'image', flow: 'bulle ou lien de flow', note: 'note' };
+const STYLE_GROUP = { road: 'road', rect: 'g', ellipse: 'g', poly: 'g', path: 'g', free: 'g', proc: 'g', wall: 'g', text: 'text', image: 'image', bubble: 'flow', link: 'flow', note: 'note' };
+const STYLE_GROUP_LABEL = { road: 'route', g: 'forme ou mur', text: 'texte', image: 'image', flow: 'bulle ou lien de flow', note: 'note' };
 /* Propriétés de style visibles pour chaque type de forme */
 const STYLE_KEYS = { shape: ['stroke', 'sw', 'dash', 'fillMode', 'fill', 'patScale', 'opacity'], proc: ['stroke', 'sw', 'dash', 'opacity'], wall: ['fill', 'stroke', 'sw', 'opacity'] };
 const styleKeysOf = k => STYLE_KEYS[k === 'proc' || k === 'wall' ? k : 'shape'];
@@ -3884,6 +3927,7 @@ function applyStyle(t, s) {
       setOrDel(t, 'color', s.color);
       break;
     case 'note': setOrDel(t, 'color', s.color); break;
+    case 'road': t.style = { ...(t.style || {}), ...deep(ss) }; for (const k of ROAD_KEYS) setOrDel(t, k, s[k]); break;
   }
   markObj(t);
   return true;
@@ -4011,7 +4055,7 @@ function worldBox(o) {
 }
 /* Taille « utile » : la ligne centrale pour un mur (l'épaisseur ne change pas quand on redimensionne) */
 function shapeBox(o) {
-  if (o.kind === 'wall') { const pts = nodeParts(o).flatMap(P => flattenNodes(P.nodes, P.closed)); return pts.length ? bboxOf(pts) : null; }
+  if (o.kind === 'wall' || o.kind === 'road') { const pts = nodeParts(o).flatMap(P => flattenNodes(P.nodes, P.closed)); return pts.length ? bboxOf(pts) : null; }
   return worldBox(o);
 }
 function unionBox(bs) {
@@ -4033,9 +4077,10 @@ function scaleObj(o, O, M, sx, sy) {
   else if (O.kind === 'link') { o.wps = (O.wps || []).map(p => f(p).map(f1)); if (O.ctrl) o.ctrl = O.ctrl.map(p => f(p).map(f1)); }
   else if (O.x !== undefined) { const c = f([O.x, O.y]); o.x = f1(c[0]); o.y = f1(c[1]); }
   if (O.slope?.a) o.slope = { ...O.slope, a: f(O.slope.a).map(f1), b: f(O.slope.b).map(f1) };
+  mapTerrain(o, O, f);
   mapExtras(o, O, f);
 }
-const SIZE_KINDS = new Set(['rect', 'ellipse', 'image', 'poly', 'path', 'free', 'proc', 'wall']);
+const SIZE_KINDS = new Set(['rect', 'ellipse', 'image', 'poly', 'path', 'free', 'proc', 'wall', 'road']);
 function sizeTargets(objs) { return objs.filter(o => o.kind !== 'link' && canEdit(o)); }
 function sizeOf(objs) {
   if (objs.length === 1 && BOX_KINDS.has(objs[0].kind)) return [objs[0].w, objs[0].h];
@@ -4047,7 +4092,7 @@ function sizeRowHTML(objs) {
   if (one && !SIZE_KINDS.has(one.kind)) return '';
   const [w, h] = sizeOf(objs), u = ppu(), U = esc(S.doc.grid.unitName);
   const fld = (id, v) => `<input type="number" id="${id}" min="0" step="0.1" value="${rd(v / u)}" style="width:66px"${v < 1e-6 ? ' disabled title="Dimension nulle"' : ''}>`;
-  const lab = one ? (one.kind === 'wall' ? 'Taille (tracé)' : 'Taille') : 'Taille (sélection)';
+  const lab = one ? (one.kind === 'wall' || one.kind === 'road' ? 'Taille (tracé)' : 'Taille') : 'Taille (sélection)';
   return row(lab, `<span class="u">L</span>${fld('szW', w)}<span class="u">H</span>${fld('szH', h)}<span class="u">${U}</span><button id="szLock" class="szlock${S.sizeLock ? ' on' : ''}" title="Conserver les proportions">🔗</button>`);
 }
 function bindSizeRow(b) {
@@ -4062,6 +4107,7 @@ function bindSizeRow(b) {
     const sx = w0 > 1e-6 ? nw / w0 : 1, sy = h0 > 1e-6 ? nh / h0 : 1, one = objs.length === 1 ? objs[0] : null;
     if (one && BOX_KINDS.has(one.kind)) {
       const kx = nw / one.w, ky = nh / one.h, c = [one.cx, one.cy];
+      if (one.terrain?.pts) { const loc = p => { const q = rotPt(p, c, -(one.rot || 0)); return rotPt([c[0] + (q[0] - c[0]) * kx, c[1] + (q[1] - c[1]) * ky], c, one.rot || 0); }; mapTerrain(one, deep(one), loc); }
       if (one.slope?.a) { const loc = p => { const q = rotPt(p, c, -(one.rot || 0)); return rotPt([c[0] + (q[0] - c[0]) * kx, c[1] + (q[1] - c[1]) * ky], c, one.rot || 0).map(f1); }; one.slope = { ...one.slope, a: loc(one.slope.a), b: loc(one.slope.b) }; }
       one.w = f1(nw); one.h = f1(nh); markObj(one);
     } else {
@@ -4503,9 +4549,1395 @@ function windowSymbol(seg, offs, T) {
     + `<path d="${P(l1)}${P(l2)}" fill="none" stroke="${col}" stroke-width="1" vector-effect="non-scaling-stroke" pointer-events="none"/>`;
 }
 
+/* ===== Routes : voies, trottoirs, terre-plein central, marquage au sol, passages piétons =====
+   Une route est un tracé (nœuds, comme un mur) qui sert d'axe à la chaussée. Le profil en travers est
+   calculé en mètres : négatif = à gauche du sens du tracé, positif = à droite. */
+const ROAD_DEF = { lanes: 1, oneWay: false, laneW: 3.5, walk: 'both', walkW: 2, median: false, medianW: 2, medianType: 'grass', center: 'auto', laneLine: 'dash', edgeLine: 'solid', curbH: 0.15, crossNums: false, sides: 'deck' };
+const ROAD_KEYS = Object.keys(ROAD_DEF);
+const ROAD_STYLE = { fill: '#55595f', mark: '#f2f2ee', walk: '#cdc7ba', opacity: 1 };
+const WALK_OPTS = { both: 'Des deux côtés', right: 'À droite', left: 'À gauche', none: 'Aucun' };
+const MEDIAN_OPTS = { grass: 'Herbe', concrete: 'Béton', paint: 'Zébras peints' };
+const MEDIAN_COL = { grass: '#6e9a4c', concrete: '#b4afa5' };
+const CENTER_OPTS = { auto: 'Automatique', dash: 'Discontinue', dashlong: 'Discontinue longue', solid: 'Continue', double: 'Double continue', mixed: 'Mixte (dépassement à droite)', none: 'Aucune' };
+const LANE_OPTS = { dash: 'Discontinue', dashlong: 'Discontinue longue', dots: 'Pointillés serrés', solid: 'Continue', none: 'Aucune' };
+const EDGE_OPTS = { solid: 'Continue', dash: 'Discontinue', dots: 'Pointillés serrés', none: 'Aucune' };
+const SIDE_OPTS = { deck: 'Tablier (pont)', ground: 'Remblai jusqu’au sol', none: 'Aucun' };
+const LINE_DASH = { dash: [3, 4], dashlong: [6, 3], dots: [1, 1] }; // trait / vide en mètres
+const edgeLineOf = o => o.edgeLine ?? (o.edges === false ? 'none' : ROAD_DEF.edgeLine);
+try {
+  S.road = { ...ROAD_DEF, ...(JSON.parse(localStorage.getItem('ac_road') || '{}') || {}) };
+  S.roadStyle = { ...ROAD_STYLE, ...(JSON.parse(localStorage.getItem('ac_roadstyle') || '{}') || {}) };
+  S.crossW = +localStorage.getItem('ac_crossw') || 4;
+} catch (e) { S.road = { ...ROAD_DEF }; S.roadStyle = { ...ROAD_STYLE }; S.crossW = 4; }
+const rp = (o, k) => o[k] ?? ROAD_DEF[k];
+function saveRoadPrefs() { savePref('ac_road', JSON.stringify(S.road)); savePref('ac_roadstyle', JSON.stringify(S.roadStyle)); }
+
+/* ---------- Profil en travers (mètres) ---------- */
+function roadProfile(o) {
+  const lanes = Math.max(1, Math.round(rp(o, 'lanes'))), lw = Math.max(0.5, +rp(o, 'laneW') || 3.5), one = !!rp(o, 'oneWay');
+  const med = !one && rp(o, 'median') ? Math.max(0.2, +rp(o, 'medianW') || 2) : 0, mt = rp(o, 'medianType');
+  const L = one ? -lanes * lw / 2 : -(lanes * lw + med / 2), R = -L;
+  const walk = rp(o, 'walk'), ww = Math.max(0.3, +rp(o, 'walkW') || 2);
+  const wl = walk === 'both' || walk === 'left' ? ww : 0, wr = walk === 'both' || walk === 'right' ? ww : 0;
+  const lines = [], lt = rp(o, 'laneLine'), et = edgeLineOf(o);
+  if (lt !== 'none') {
+    if (one) for (let i = 1; i < lanes; i++) lines.push({ d: L + i * lw, t: lt });
+    else for (let i = 1; i < lanes; i++) lines.push({ d: med / 2 + i * lw, t: lt }, { d: -(med / 2 + i * lw), t: lt });
+  }
+  if (!one) {
+    if (!med) {
+      const c = rp(o, 'center'), ct = c === 'auto' ? (lanes > 1 ? 'solid' : 'dash') : c;
+      if (ct === 'double') lines.push({ d: -0.15, t: 'solid' }, { d: 0.15, t: 'solid' });
+      else if (ct === 'mixed') lines.push({ d: -0.15, t: 'solid' }, { d: 0.15, t: 'dash' });
+      else if (ct !== 'none') lines.push({ d: 0, t: ct });
+    } else if (mt === 'paint') lines.push({ d: -med / 2, t: 'solid' }, { d: med / 2, t: 'solid' });
+  }
+  if (et !== 'none') {
+    lines.push({ d: L + 0.3, t: et }, { d: R - 0.3, t: et });
+    if (med && mt !== 'paint') lines.push({ d: -med / 2 - 0.3, t: et }, { d: med / 2 + 0.3, t: et });
+  }
+  return { lanes, lw, one, med, mt, L, R, wl, wr, lines };
+}
+function roadWidths(o) { const P = roadProfile(o); return { carriage: P.R - P.L, total: P.R - P.L + P.wl + P.wr }; }
+function roadAxis(o) { const W = wallLine(o); return { W, pts: W.closed ? W.pts.slice(0, -1) : W.pts, closed: W.closed }; }
+
+/* ---------- Géométrie ---------- */
+const roadEdge = (A, d) => offsetLine(A.pts, d * ppu(), A.closed);
+const roadPathD = (P, closed) => 'M' + ptsStr(P).replace(/ /g, 'L') + (closed ? 'Z' : '');
+function roadFootprint(o) {
+  const A = roadAxis(o); if (A.pts.length < 2) return A.pts;
+  const P = roadProfile(o); return [...roadEdge(A, P.L - P.wl), ...roadEdge(A, P.R + P.wr)];
+}
+/* Passages piétons : tronçons de l'axe portés par un nœud (op.type = 'cross') */
+function roadCrossings(o, W = wallLine(o)) { return wallOpeningRanges(o, W).filter(r => r.op?.type === 'cross'); }
+function roadArrow(W, s, d, u) {
+  const p = wallPointAt(W, s), q = wallPointAt(W, s + 0.5 * u), l = dist(p, q) || 1, t = [(q[0] - p[0]) / l, (q[1] - p[1]) / l], n = [-t[1], t[0]];
+  const pt = (a, c) => [p[0] + t[0] * a * u + n[0] * (d + c) * u, p[1] + t[1] * a * u + n[1] * (d + c) * u];
+  return [pt(-2, -0.15), pt(0.8, -0.15), pt(0.8, -0.55), pt(2, 0), pt(0.8, 0.55), pt(0.8, 0.15), pt(-2, 0.15)];
+}
+/* Hauteur le long de l'axe (nœuds avec une hauteur) : z relatif à la hauteur au sol de la route */
+function roadZ(o, W) {
+  const zf = pathZFn(o, W); if (!zf) return null;
+  const e0 = o.elev || 0; return s => zf(s) - e0;
+}
+
+/* ---------- Rendu (vue de dessus et iso ; en iso la route suit ses hauteurs, trottoirs et terre-plein sont surélevés) ---------- */
+function roadSVG(o, id, X) {
+  const W0 = wallLine(o); if (W0.pts.length < 2) return '';
+  const u = ppu(), tS = o.closed ? 0 : roadTrimLen(o, 'S'), tE = o.closed ? 0 : roadTrimLen(o, 'E');
+  if (tS + tE >= W0.total - 0.2 * u) return ''; // la route est entièrement dans ses carrefours
+  const W = tS || tE ? trimLine(W0, tS, W0.total - tE) : W0, off = W.off || 0;
+  const A = { W, pts: W.closed ? W.pts.slice(0, -1) : W.pts, closed: W.closed };
+  const P = roadProfile(o), s = o.style || {}, hv = S.doc.settings.heightView, iso = isIso();
+  const zf0 = roadZ(o, W0), zfn = zf0 ? (sp => zf0(sp + off)) : null;
+  const base = floorAlt(layerById(o.layer)?.floor) + (o.elev || 0), curb = Math.max(0, +rp(o, 'curbH') || 0);
+  const zs = zfn ? A.pts.map((p, i) => zfn(W.cum[i])) : null, v1 = iso ? unproj(0, -liftOfAlt(1)) : [0, 0];
+  const lift = (pts, zz, extra = 0) => !iso || (!zz && !extra) ? pts : pts.map((p, i) => { const z = (zz ? zz[i] : 0) + extra; return [p[0] + v1[0] * z, p[1] + v1[1] * z]; });
+  const edge = (d, extra = 0) => lift(roadEdge(A, d), zs, extra);
+  const band = (a, b, extra = 0) => { const E1 = edge(a, extra), E2 = edge(b, extra); return A.closed ? roadPathD(E1, true) + roadPathD(E2, true) : roadPathD([...E1, ...E2.reverse()], true); };
+  const rule = A.closed ? ' fill-rule="evenodd"' : '';
+  const road = s.fill || ROAD_STYLE.fill, mark = s.mark || ROAD_STYLE.mark, walkC = s.walk || ROAD_STYLE.walk;
+  const hitA = X ? '' : ` pointer-events="all"`;
+  /* Vue hauteurs : quadrilatères colorés selon la hauteur de chaque tronçon */
+  const hvBand = (a, b, extra) => {
+    if (!zs) return `<path${id} d="${band(a, b, extra)}"${rule} fill="${heightColor(base + extra)}" stroke="none"${hitA}/>`;
+    const E1 = edge(a, extra), E2 = edge(b, extra), n = E1.length, segs = A.closed ? n : n - 1; let h = '';
+    for (let i = 0; i < segs; i++) { const j = (i + 1) % n, c = heightColor(base + ((zs[i] + zs[j]) / 2) + extra); h += `<polygon${id} points="${ptsStr([E1[i], E1[j], E2[j], E2[i]])}" fill="${c}" stroke="${c}" stroke-width="0.6" vector-effect="non-scaling-stroke"${hitA}/>`; }
+    return h;
+  };
+  let sides = '', low = '', carr = '', marks = '', raised = '', tags = '';
+  // Côtés en iso (tablier ou remblai) quand la route est en hauteur
+  const sideMode = rp(o, 'sides'), e0 = o.elev || 0, hasH = e0 > 0.05 || (zs && zs.some(z => z + e0 > 0.05));
+  if (iso && hasH && sideMode !== 'none') {
+    const outerL = P.L - P.wl, outerR = P.R + P.wr, Eraw = { L: roadEdge(A, outerL), R: roadEdge(A, outerR) }, n = A.pts.length, segs = A.closed ? n : n - 1;
+    const topX = { L: P.wl ? curb : 0, R: P.wr ? curb : 0 }, colS = { L: P.wl ? walkC : road, R: P.wr ? walkC : road };
+    const zAt = i => (zs ? zs[i] : 0), bot = i => sideMode === 'ground' ? -e0 : Math.max(-e0, zAt(i) - 0.8); // jamais sous le sol de l'étage
+    const at = (p, z) => [p[0] + v1[0] * z, p[1] + v1[1] * z];
+    const face = (a, b, za, zb, ba, bb, nrm, col) => {
+      if (proj(nrm[0], nrm[1])[1] <= 0.001 || (za - ba < 0.02 && zb - bb < 0.02)) return '';
+      const c = hv ? heightColor(base + Math.max(za, zb)) : shade(col, -0.32);
+      return `<polygon${id} points="${ptsStr([at(a, ba), at(b, bb), at(b, zb), at(a, za)])}" fill="${c}" stroke="${c}" stroke-width="0.6" vector-effect="non-scaling-stroke"${hitA}/>`;
+    };
+    for (const k of ['L', 'R']) {
+      const E = Eraw[k];
+      for (let i = 0; i < segs; i++) {
+        const j = (i + 1) % n, dx = E[j][0] - E[i][0], dy = E[j][1] - E[i][1], l = Math.hypot(dx, dy); if (l < 0.01) continue;
+        const nr = [-dy / l, dx / l], out = k === 'R' ? nr : [-nr[0], -nr[1]];
+        sides += face(E[i], E[j], zAt(i) + topX[k], zAt(j) + topX[k], bot(i), bot(j), out, colS[k]);
+      }
+    }
+    if (!A.closed) for (const [i, j] of [[0, 1], [n - 1, n - 2]]) { // extrémités : face tournée vers l'extérieur
+      const q = A.pts[i], r = A.pts[j], l = dist(q, r) || 1;
+      sides += face(Eraw.L[i], Eraw.R[i], zAt(i), zAt(i), bot(i), bot(i), [(q[0] - r[0]) / l, (q[1] - r[1]) / l], road);
+    }
+  }
+  // Trottoirs et terre-plein : une copie sombre (bordure visible en iso), puis le dessus surélevé
+  const raisedBand = (a, b, col) => {
+    if (hv) { raised += hvBand(a, b, curb); return; }
+    if (iso && curb) low += `<path d="${band(a, b)}"${rule} fill="${shade(col, -0.38)}" stroke="none"/>`;
+    raised += `<path${id} d="${band(a, b, iso ? curb : 0)}"${rule} fill="${col}" stroke="${shade(col, -0.3)}" stroke-width="${rd(0.12 * u)}" stroke-linejoin="round"${hitA}/>`;
+  };
+  if (P.wl) raisedBand(P.L - P.wl, P.L, walkC);
+  if (P.wr) raisedBand(P.R, P.R + P.wr, walkC);
+  carr += hv ? hvBand(P.L, P.R, 0) : `<path${id} d="${band(P.L, P.R)}"${rule} fill="${road}" stroke="none"${hitA}/>`;
+  if (P.med) {
+    if (P.mt === 'paint') { if (!hv) carr += `<path d="${band(-P.med / 2, P.med / 2)}"${rule} fill="url(#${ensurePattern('hatch', mark, clamp(0.12 * u, 0.25, 20))})" stroke="none" pointer-events="none"/>`; }
+    else raisedBand(-P.med / 2, P.med / 2, MEDIAN_COL[P.mt] || MEDIAN_COL.grass);
+  }
+  const crs = roadCrossings(o, W0).map(r => { const q = [r[0] - off, r[1] - off]; q.op = r.op; q.i = r.i; return q; }).filter(r => r[0] >= -1e-6 && r[1] <= W.total + 1e-6);
+  if (!hv) {
+    const sw = rd(0.15 * u), dashA = t => LINE_DASH[t] ? ` stroke-dasharray="${rd(LINE_DASH[t][0] * u)} ${rd(LINE_DASH[t][1] * u)}"` : '';
+    for (const l of P.lines) marks += `<path d="${roadPathD(edge(l.d), A.closed)}" fill="none" stroke="${mark}" stroke-width="${sw}"${dashA(l.t)} stroke-linejoin="round" pointer-events="none"/>`;
+    const zAtS = sp => zfn ? zfn(sp) : 0, liftAt = (pts, sp) => { if (!iso) return pts; const z = zAtS(sp); return pts.map(p => [p[0] + v1[0] * z, p[1] + v1[1] * z]); };
+    if (P.one && W.total > 6 * u) { // flèches de sens unique dans chaque voie, hors passages piétons
+      const step = 25 * u, n = Math.max(1, Math.floor((W.total - 6 * u) / step) + 1), s0 = (W.total - (n - 1) * step) / 2;
+      const free = sp => !crs.some(r => sp > r[0] - 4 * u && sp < r[1] + 4 * u);
+      for (let k = 0; k < n; k++) {
+        let at = s0 + k * step; if (!free(at)) at = [at - 8 * u, at + 8 * u].find(v => v > 3 * u && v < W.total - 3 * u && free(v)); if (at == null) continue;
+        for (let i = 0; i < P.lanes; i++) marks += `<polygon points="${ptsStr(liftAt(roadArrow(W, at, P.L + (i + 0.5) * P.lw, u), at))}" fill="${mark}" pointer-events="none"/>`;
+      }
+    }
+    for (const r of crs) { // bandes parallèles à l'axe, sur toute la chaussée
+      const seg = wallExtract(W, r[0], r[1]); if (seg.length < 2) continue;
+      let acc = r[0]; const sz = seg.map((p, k) => { if (k) acc += dist(p, seg[k - 1]); return zAtS(acc); });
+      const segL = (d) => { const E = offsetLine(seg, d * u, false); return iso ? E.map((p, k) => [p[0] + v1[0] * sz[k], p[1] + v1[1] * sz[k]]) : E; };
+      for (let d = P.L + 0.3; d + 0.5 <= P.R - 0.29; d += 1) marks += `<path d="${roadPathD([...segL(d), ...segL(d + 0.5).reverse()], true)}" fill="${mark}" stroke="none" pointer-events="none"/>`;
+      if (!X) marks += `<path class="hit"${id} data-open="${r.i}" data-opart="0" d="${roadPathD(segL(0), false)}" fill="none" stroke="transparent" stroke-width="${rd((P.R - P.L) * u)}"/>`;
+    }
+  }
+  if (rp(o, 'crossNums') && crs.length) { // numéros des passages piétons, toujours lisibles (redressés en iso)
+    const m = iso ? isoMatrix() : null, det = m ? m[0] * m[3] - m[1] * m[2] : 1;
+    const inv = m ? ` matrix(${rd(m[3] / det)},${rd(-m[2] / det)},${rd(-m[1] / det)},${rd(m[0] / det)},0,0)` : '';
+    crs.forEach((r, k) => {
+      const sm = (r[0] + r[1]) / 2, c = wallPointAt(W, sm), q = wallPointAt(W, sm + 0.5 * u), l = dist(c, q) || 1, nr = [-(q[1] - c[1]) / l, (q[0] - c[0]) / l];
+      const d = (P.wr && !P.wl ? P.R + P.wr + 1.4 : P.L - P.wl - 1.4) * u, z = zfn ? zfn(sm) : 0; /* du côté du trottoir */ let pt = [c[0] + nr[0] * d, c[1] + nr[1] * d]; if (iso) pt = [pt[0] + v1[0] * (z + curb), pt[1] + v1[1] * (z + curb)];
+      tags += `<g transform="translate(${f1(pt[0])},${f1(pt[1])})${inv}" pointer-events="none"><circle r="${rd(0.9 * u)}" fill="#1f5fbf" stroke="#fff" stroke-width="${rd(0.14 * u)}"/><text text-anchor="middle" dominant-baseline="central" font-family="${FONT.replace(/"/g, "'")}" font-weight="700" font-size="${rd(1.05 * u)}" fill="#fff">${k + 1}</text></g>`;
+    });
+  }
+  const op = s.opacity != null && s.opacity !== 1 ? ` opacity="${s.opacity}"` : '';
+  return `<g${op}>${sides}${low}${carr}${marks}${raised}${tags}</g>`;
+}
+
+/* ---------- Tracé : nouvelle route, conversion, sens, virages ---------- */
+function newRoadProps() { return { ...deep(S.road), style: deep(S.roadStyle) }; }
+function roadFromShape(src) {
+  if (!src || !canEdit(src)) return;
+  const nodes = deep(shapeNodes(src)).map(n => { const m = { ...n }; for (const k of ['x', 'y', 'ix', 'iy', 'ox', 'oy']) m[k] = f1(m[k]); delete m.op; return m; });
+  if (nodes.length < 2) { toast('Tracé trop court pour une route'); return; }
+  const L = layerById(src.layer), idx = L ? L.items.indexOf(src.id) : -1;
+  const o = addObject({ kind: 'road', nodes, closed: nodesClosed(src), ...newRoadProps() }, src.layer, idx >= 0 ? idx : undefined);
+  if (src.name) o.name = src.name;
+  removeObject(src.id); S.sel = new Set([o.id]); S.vertexEdit = null; commit();
+  toast(`Route créée : ${roadWidths(o).total} ${S.doc.grid.unitName} de large`);
+}
+function reverseRoad(o) {
+  if (o.pts) o.pts.reverse();
+  if (o.nodes) {
+    const n = o.nodes.length, ops = o.nodes.map(x => x.op);
+    o.nodes.reverse().forEach(x => { [x.ix, x.ox] = [x.ox, x.ix]; [x.iy, x.oy] = [x.oy, x.iy]; delete x.op; });
+    ops.forEach((op, j) => { if (!op) return; const k = o.closed ? ((n - 2 - j) % n + n) % n : n - 2 - j; if (k >= 0 && k < n) o.nodes[k].op = op; });
+  }
+  const w = rp(o, 'walk'); if (w === 'left' || w === 'right') o.walk = w === 'left' ? 'right' : 'left'; // les trottoirs restent du même côté
+  swapJunctionEnds(o);
+  markObj(o); commit(); toast(rp(o, 'oneWay') ? 'Sens de circulation inversé' : 'Sens du tracé inversé');
+}
+/* Arrondit chaque angle par un congé : deux nœuds sur les tronçons voisins reliés par une courbe ;
+   les lignes droites restent droites et les passages piétons ne bougent pas */
+function smoothRoad(o) {
+  const nodes = ensureNodes(o).nodes, n = nodes.length, closed = !!o.closed, out = []; let c = 0;
+  const flat = x => x.ix === x.x && x.iy === x.y && x.ox === x.x && x.oy === x.y;
+  nodes.forEach((x, i) => {
+    const prev = closed ? nodes[(i - 1 + n) % n] : nodes[i - 1], next = closed ? nodes[(i + 1) % n] : nodes[i + 1];
+    if (!prev || !next || x.op || prev.op || !flat(x) || prev.ox !== prev.x || prev.oy !== prev.y || next.ix !== next.x || next.iy !== next.y) { out.push(x); return; }
+    const la = Math.hypot(prev.x - x.x, prev.y - x.y), lb = Math.hypot(next.x - x.x, next.y - x.y);
+    const a = [(prev.x - x.x) / (la || 1), (prev.y - x.y) / (la || 1)], b = [(next.x - x.x) / (lb || 1), (next.y - x.y) / (lb || 1)];
+    if (!la || !lb || Math.abs(a[0] * b[1] - a[1] * b[0]) < 0.02) { out.push(x); return; } // aligné : pas d'angle
+    const r = Math.min(la, lb) * 0.45, k = 0.55;
+    const P1 = [x.x + a[0] * r, x.y + a[1] * r], P2 = [x.x + b[0] * r, x.y + b[1] * r];
+    out.push({ x: f1(P1[0]), y: f1(P1[1]), ix: f1(P1[0]), iy: f1(P1[1]), ox: f1(P1[0] - a[0] * r * k), oy: f1(P1[1] - a[1] * r * k) });
+    out.push({ x: f1(P2[0]), y: f1(P2[1]), ix: f1(P2[0] - b[0] * r * k), iy: f1(P2[1] - b[1] * r * k), ox: f1(P2[0]), oy: f1(P2[1]) });
+    c++;
+  });
+  if (!c) { toast('Aucun angle à arrondir'); return; }
+  o.nodes = out; S.vertexEdit = null; markObj(o); commit(); toast(`${c} virage${c > 1 ? 's' : ''} arrondi${c > 1 ? 's' : ''} (rayon réglable avec l’outil A)`);
+}
+
+/* ---------- Outil Passage piéton ---------- */
+function downCross(e, sp, hi, o) {
+  if (S.mode !== 'edit') return;
+  const openEl = e.target.closest?.('[data-open]');
+  if (o && o.kind === 'road' && openEl && e.altKey) { const n = o.nodes?.[+openEl.dataset.open]; if (n) delete n.op; S.sel = new Set([o.id]); markObj(o); commit(); toast('Passage piéton retiré (les nœuds restent)'); return; }
+  const road = o && o.kind === 'road' ? o : null; let best = null;
+  const cands = road ? [road] : Object.values(S.doc.objects).filter(x => x.kind === 'road' && canEdit(x));
+  for (const r of cands) { const lift = objLift(r), q = nearestOnNodes(shapeNodes(r), nodesClosed(r), sp, p => W2S(p[0], p[1], lift)); if (q.i >= 0 && (!best || q.d < best.d)) best = { r, ...q }; }
+  if (!best || (!road && best.d > 24)) { toast('Clique sur une route pour y poser un passage piéton'); return; }
+  const r = best.r, nodes = ensureNodes(r).nodes, a = nodes[best.i], b = nodes[(best.i + 1) % nodes.length];
+  if (a.op) { toast('Il y a déjà un passage piéton ici : règle sa largeur en déplaçant ses nœuds (outil A)'); return; }
+  const half = (S.crossW * ppu() / 2) / (cubicLen(a, b) || 1);
+  let t0 = best.t - half, t1 = best.t + half;
+  if (t0 < 0.02) { t1 += 0.02 - t0; t0 = 0.02; } if (t1 > 0.98) { t0 -= t1 - 0.98; t1 = 0.98; } t0 = Math.max(0.02, t0);
+  if (t1 - t0 < 0.01) { toast('Tronçon trop court pour un passage piéton'); return; }
+  splitNodes(nodes, best.i, t1); splitNodes(nodes, best.i, t0 / t1);
+  nodes[best.i + 1].op = { type: 'cross' };
+  S.sel = new Set([r.id]); S.activeLayer = r.layer; markObj(r); commit();
+  toast('Passage piéton posé : déplace ses deux nœuds orange (outil A) pour régler sa largeur', 3200);
+}
+
+/* ---------- Barre d'options des outils Route et Passage piéton ---------- */
+function roadToolOptsHTML(t) {
+  const U = esc(S.doc.grid.unitName), r = S.road;
+  if (t === 'cross') return `<label>Largeur du passage <input type="number" data-rk="crossW" data-t="num" min="1" step="0.5" value="${S.crossW}" style="width:52px"> ${U}</label><span class="muted">Clic sur une route</span>`;
+  const sel = (k, v, o) => `<select data-rk="${k}">${Object.entries(o).map(([a, b]) => `<option value="${a}"${a == v ? ' selected' : ''}>${esc(b)}</option>`).join('')}</select>`;
+  return `<label>${r.oneWay ? 'Voies' : 'Voies par sens'} <input type="number" data-rk="lanes" data-t="num" min="1" max="8" step="1" value="${r.lanes}" style="width:44px"></label>`
+    + `<label><input type="checkbox" data-rk="oneWay" ${r.oneWay ? 'checked' : ''}> sens unique</label>`
+    + `<label>Voie <input type="number" data-rk="laneW" data-t="num" min="0.5" step="0.25" value="${r.laneW}" style="width:52px"> ${U}</label>`
+    + `<label>Trottoirs ${sel('walk', r.walk, WALK_OPTS)}</label>`
+    + (r.oneWay ? '' : `<label><input type="checkbox" data-rk="median" ${r.median ? 'checked' : ''}> terre-plein</label>`)
+    + `<span class="muted">${rd(roadWidths(r).total)} ${U}</span>`;
+}
+function bindRoadToolOpts(root) {
+  $$('[data-rk]', root).forEach(el => el.addEventListener('change', () => {
+    const k = el.dataset.rk, v = el.type === 'checkbox' ? el.checked : el.dataset.t === 'num' ? parseFloat(el.value) : el.value;
+    if (k === 'crossW') { if (isNum(v) && v > 0) { S.crossW = v; savePref('ac_crossw', String(v)); } return; }
+    if (el.dataset.t === 'num' && !(isNum(v) && v > 0)) return;
+    S.road[k] = k === 'lanes' ? Math.max(1, Math.round(v)) : v; saveRoadPrefs();
+    if (el.type === 'checkbox' || el.tagName === 'SELECT') setTimeout(renderToolOptions, 0); else { const m = root.querySelector('.box .muted:last-child'); if (m) m.textContent = `${rd(roadWidths(S.road).total)} ${S.doc.grid.unitName}`; }
+  }));
+}
+
+/* ---------- Panneau Propriétés ---------- */
+function roadSum(o) {
+  const P = roadProfile(o), U = S.doc.grid.unitName, w = roadWidths(o);
+  const lanes = P.one ? `${P.lanes} voie${P.lanes > 1 ? 's' : ''} sens unique` : `2 × ${P.lanes} voie${P.lanes > 1 ? 's' : ''}`;
+  return `${lanes} · ${rd(w.total)} ${U}`;
+}
+function roadPropsHTML(o, size) {
+  const U = esc(S.doc.grid.unitName), P = roadProfile(o), w = roadWidths(o), W = wallLine(o), s = o.style || {};
+  const body = row(P.one ? 'Voies' : 'Voies par sens', numIn('lanes', P.lanes, 'min="1" max="8" step="1" data-rebuild') + `<label class="u">${chkIn('oneWay', P.one, 'data-rebuild')} sens unique</label>`)
+    + row('Largeur d’une voie', numIn('laneW', rp(o, 'laneW'), 'min="0.5" step="0.25"') + `<span class="u">${U}</span>`)
+    + row('Trottoirs', selIn('walk', rp(o, 'walk'), WALK_OPTS).replace('<select', '<select data-rebuild'))
+    + (P.wl || P.wr ? row('Largeur trottoir', numIn('walkW', rp(o, 'walkW'), 'min="0.3" step="0.25"') + `<span class="u">${U}</span>`) : '')
+    + (P.one ? '' : row('Terre-plein central', chkIn('median', !!rp(o, 'median'), 'data-rebuild') + (P.med ? numIn('medianW', rp(o, 'medianW'), 'min="0.2" step="0.25"') + `<span class="u">${U}</span>` : '')))
+    + (P.med ? row('Type', selIn('medianType', P.mt, MEDIAN_OPTS).replace('<select', '<select data-rebuild')) : '')
+    + `<div class="kv"><span>Largeur totale</span><b>${rd(w.total)} ${U} <span class="muted">(chaussée ${rd(w.carriage)})</span></b></div>`
+    + roadJunctionInfo(o)
+    + subMore('roadmore', 'Plus de réglages', `bordures ${rd(rp(o, 'curbH'))} ${U}${o.closed ? ' · boucle' : ''}`,
+      row('Bordures (iso)', numIn('curbH', rp(o, 'curbH'), 'min="0" step="0.05"') + `<span class="u">${U} · hauteur des trottoirs</span>`)
+      + row('Boucle fermée', chkIn('closed', o.closed, 'data-rebuild')));
+  let h = sec('road', 'Route', roadSum(o), body, true);
+  const et = edgeLineOf(o), ct = rp(o, 'center'), lt = rp(o, 'laneLine');
+  h += sec('roadmark', 'Marquage au sol', `rive ${EDGE_OPTS[et].toLowerCase()}${P.lanes > 1 ? ' · voies ' + LANE_OPTS[lt].toLowerCase() : ''}`,
+    (P.one || P.med ? '' : row('Ligne centrale', selIn('center', ct, CENTER_OPTS)))
+    + (P.lanes > 1 ? row('Entre les voies', selIn('laneLine', lt, LANE_OPTS)) : '')
+    + row('Lignes de rive', selIn('edgeLine', et, EDGE_OPTS))
+    + `<p class="muted">Ligne mixte : le côté discontinu est à droite du sens du tracé (⇄ Inverser le sens pour l’autre côté).</p>`);
+  const cr = roadCrossings(o, W);
+  h += sec('cross', `Passages piétons (${cr.length})`, cr.length ? (rp(o, 'crossNums') ? 'numérotés' : '') : 'aucun',
+    (cr.map((r, k) => `<div class="outrow"><span>🚸 Passage ${k + 1}</span><span class="grow"></span><span class="muted">${fmtLen(r[1] - r[0])}</span><button data-crdel="${r.i}" title="Retirer (les nœuds restent)">✕</button></div>`).join('')
+      || '<p class="muted">Aucun passage piéton.</p>')
+    + row('Numéros sur la carte', chkIn('crossNums', !!rp(o, 'crossNums')) + '<span class="u">1, 2, 3… à côté de chaque passage</span>')
+    + '<p class="muted">Outil Passage piéton (X) : clic sur la route. Sa largeur se règle en déplaçant ses nœuds orange (outil A).</p>', cr.length > 0);
+  h += sec('zpath', 'Hauteurs', pathZSum(o), pathHeightsBody(o, row('Côtés (iso)', selIn('sides', rp(o, 'sides'), SIDE_OPTS) + '<span class="u">quand la route est en hauteur</span>')));
+  h += sec('look', 'Couleurs', swatch(s.fill || ROAD_STYLE.fill) + swatch(s.walk || ROAD_STYLE.walk) + swatch(s.mark || ROAD_STYLE.mark),
+    row('Chaussée', colorIn('style.fill', s.fill || ROAD_STYLE.fill)) + row('Marquage', colorIn('style.mark', s.mark || ROAD_STYLE.mark)) + row('Trottoirs', colorIn('style.walk', s.walk || ROAD_STYLE.walk))
+    + row('Opacité', rangeIn('style.opacity', s.opacity ?? 1, 0, 1, 0.05)));
+  h += sec('dim', 'Dimensions', sizeSum([o]), size + `<div class="kv"><span>Longueur (axe)</span><b>${fmtLen(W.total)}</b></div>`);
+  return h;
+}
+function roadTools(o) {
+  return `<div class="btnrow"><button id="editPts" title="Outil Édition des nœuds (A)">Éditer les nœuds</button><button id="toCross" title="Outil Passage piéton (X)">Passage piéton</button></div>`
+    + `<div class="btnrow"><button id="roadRev" title="Inverse le sens du tracé (et la circulation d’un sens unique) ; les trottoirs restent en place">⇄ Inverser le sens</button><button id="roadSmooth" title="Transforme les angles du tracé en courbes">⌒ Arrondir les virages</button></div>`
+    + (rp(o, 'oneWay') ? '' : `<div class="btnrow"><button id="roadSplit" title="Crée deux routes à sens unique, chacune avec son propre tracé">⇉ Séparer les deux sens</button></div>`);
+}
+function bindRoadProps(b, o) {
+  $('#toCross', b)?.addEventListener('click', () => setTool('cross'));
+  $('#roadRev', b)?.addEventListener('click', () => reverseRoad(o));
+  $('#roadSmooth', b)?.addEventListener('click', () => smoothRoad(o));
+  $('#roadSplit', b)?.addEventListener('click', () => splitRoad(o));
+  $('#roadDetach', b)?.addEventListener('click', () => { detachRoad(o); commit(); });
+  $$('[data-crdel]', b).forEach(x => x.onclick = () => { const n = o.nodes?.[+x.dataset.crdel]; if (n) delete n.op; markObj(o); commit(); });
+  bindPathHeights(b, o);
+}
+function swapJunctionEnds(o) { const a = o.jS, b = o.jE; delete o.jS; delete o.jE; if (b) o.jS = b; if (a) o.jE = a; }
+/* ---------- Séparer les deux sens : deux routes à sens unique, chacune avec son tracé ---------- */
+/* Décale les nœuds (et leurs poignées) de d px vers la droite du sens du tracé */
+function offsetNodes(nodes, closed, d) {
+  const n = nodes.length, P = (x) => [x.x, x.y];
+  const dirOut = i => { const a = nodes[i], b = nodes[(i + 1) % n]; for (const q of [[a.ox, a.oy], [b.ix, b.iy], P(b)]) { const v = [q[0] - a.x, q[1] - a.y]; if (Math.hypot(v[0], v[1]) > 1e-6) return v; } return null; };
+  const dirIn = i => { const b = nodes[i], a = nodes[(i - 1 + n) % n]; for (const q of [[b.ix, b.iy], [a.ox, a.oy], P(a)]) { const v = [b.x - q[0], b.y - q[1]]; if (Math.hypot(v[0], v[1]) > 1e-6) return v; } return null; };
+  const nrm = v => { const l = Math.hypot(v[0], v[1]) || 1; return [-v[1] / l, v[0] / l]; };
+  const out = nodes.map((x, i) => {
+    const ti = closed || i > 0 ? dirIn(i) : null, to = closed || i < n - 1 ? dirOut(i) : null;
+    const n1 = ti ? nrm(ti) : null, n2 = to ? nrm(to) : null;
+    let m = n1 && n2 ? [n1[0] + n2[0], n1[1] + n2[1]] : (n1 || n2 || [0, 0]); const ml = Math.hypot(m[0], m[1]) || 1; m = [m[0] / ml, m[1] / ml];
+    const ref = n2 || n1 || m, k = d / Math.max(0.25, m[0] * ref[0] + m[1] * ref[1]);
+    return { ...deep(x), x: x.x + m[0] * k, y: x.y + m[1] * k };
+  });
+  const segs = closed ? n : n - 1;
+  for (let i = 0; i < n; i++) { out[i].ix = out[i].x; out[i].iy = out[i].y; out[i].ox = out[i].x; out[i].oy = out[i].y; }
+  for (let i = 0; i < segs; i++) { // poignées : même direction, longueur à l'échelle du tronçon décalé
+    const j = (i + 1) % n, a = nodes[i], b = nodes[j], A = out[i], B = out[j], r = (Math.hypot(B.x - A.x, B.y - A.y) || 1) / (Math.hypot(b.x - a.x, b.y - a.y) || 1);
+    A.ox = A.x + (a.ox - a.x) * r; A.oy = A.y + (a.oy - a.y) * r; B.ix = B.x + (b.ix - b.x) * r; B.iy = B.y + (b.iy - b.y) * r;
+  }
+  return out.map(x => { for (const k of ['x', 'y', 'ix', 'iy', 'ox', 'oy']) x[k] = f1(x[k]); return x; });
+}
+function splitRoad(o) {
+  if (!o || o.kind !== 'road' || rp(o, 'oneWay') || !canEdit(o)) return;
+  const nodes = ensureNodes(o).nodes, P = roadProfile(o), u = ppu(), half = P.lanes * P.lw / 2, d = (P.med / 2 + half) * u, walk = rp(o, 'walk');
+  const L = layerById(o.layer), idx = L.items.indexOf(o.id), common = { ...deep(o) };
+  for (const k of ['id', 'nodes', 'pts', 'grp', 'name']) delete common[k]; // jS / jE gardés : les deux routes restent rattachées
+  Object.assign(common, { oneWay: true, median: false, center: 'auto' });
+  const right = addObject({ ...deep(common), nodes: offsetNodes(nodes, !!o.closed, d), walk: walk === 'both' || walk === 'right' ? 'right' : 'none' }, o.layer, idx);
+  const left = addObject({ ...deep(common), nodes: offsetNodes(nodes, !!o.closed, -d), walk: walk === 'both' || walk === 'left' ? 'left' : 'none' }, o.layer, idx);
+  if (o.name) { right.name = o.name + ' (sens 1)'; left.name = o.name + ' (sens 2)'; }
+  removeObject(o.id);
+  // la moitié gauche roule dans l'autre sens : on inverse son tracé (ses trottoirs restent du même côté)
+  const n = left.nodes.length, ops = left.nodes.map(x => x.op);
+  left.nodes.reverse().forEach(x => { [x.ix, x.ox] = [x.ox, x.ix]; [x.iy, x.oy] = [x.oy, x.iy]; delete x.op; });
+  ops.forEach((op, j) => { if (!op) return; const k = left.closed ? ((n - 2 - j) % n + n) % n : n - 2 - j; if (k >= 0 && k < n) left.nodes[k].op = op; });
+  if (left.walk === 'left') left.walk = 'right';
+  swapJunctionEnds(left);
+  S.sel = new Set([right.id, left.id]); S.vertexEdit = null; commit();
+  toast('Deux routes à sens unique créées : chacune a son propre tracé (outil A pour les écarter)', 3500);
+}
+/* Les réglages modifiés dans le panneau deviennent ceux des prochaines routes */
+function roadRemember(o, k) {
+  if (ROAD_KEYS.includes(k) && o[k] !== undefined && o[k] !== null) { S.road[k] = o[k]; saveRoadPrefs(); }
+  else if (k.startsWith('style.')) { Object.assign(S.roadStyle, deep(o.style)); saveRoadPrefs(); }
+}
+
+/* ---------- Légende ---------- */
+function roadLegendEntries(shown) {
+  let road = null, cross = false;
+  for (const L of shown) if (L.type === 'draw') for (const id of L.items) { const o = obj(id); if (o?.kind === 'road') { road ||= o; if (!cross && roadCrossings(o).length) cross = true; } }
+  const out = [];
+  if (road) out.push({ key: 'road', label: 'Route', kind: 'road', color: road.style?.fill || ROAD_STYLE.fill, mark: road.style?.mark || ROAD_STYLE.mark, walk: road.style?.walk || ROAD_STYLE.walk });
+  if (cross) out.push({ key: 'cross', label: 'Passage piéton', kind: 'cross', color: road.style?.fill || ROAD_STYLE.fill, mark: road.style?.mark || ROAD_STYLE.mark });
+  return out;
+}
+function roadLegendSymbol(e) {
+  if (e.kind === 'road') return `<rect x="-13" y="-8" width="26" height="16" fill="${e.walk}"/><rect x="-13" y="-5.5" width="26" height="11" fill="${e.color}"/><path d="M-12,0H12" stroke="${e.mark}" stroke-width="1.3" stroke-dasharray="4 3"/>`;
+  return `<rect x="-13" y="-8" width="26" height="16" fill="${e.color}"/>` + [-6.5, -2, 2.5].map(y => `<rect x="-6" y="${y}" width="12" height="2.4" fill="${e.mark}"/>`).join('');
+}
+
+/* ===== Hauteurs par points =====
+   1. Le long d'un tracé (routes, lignes ouvertes) : un nœud peut recevoir une hauteur (node.z, en m depuis l'étage).
+      Entre deux nœuds à hauteur, la hauteur varie régulièrement selon la longueur ; les extrémités sans hauteur
+      sont à la « hauteur au sol » de l'objet.
+   2. Sur une surface (relief Terrain) : des points de hauteur posés dans la forme + les nœuds du contour.
+      La surface est triangulée entre ces points (chaque triangle est plan). */
+
+/* ---------- 1. Tracés ---------- */
+function hasPathZ(o) { return !!o?.nodes && o.nodes.some(n => isNum(n.z)); }
+function pathZFn(o, W = wallLine(o)) {
+  if (!hasPathZ(o)) return null;
+  const nodes = o.nodes, n = nodes.length, base = o.elev || 0, T = W.total, closed = !!o.closed;
+  const at = i => (i < W.segStart.length ? W.segStart[i] : T);
+  const C = [];
+  nodes.forEach((x, i) => { if (isNum(x.z)) C.push([at(i), +x.z]); });
+  if (!closed) { if (!isNum(nodes[0].z)) C.unshift([0, base]); if (!isNum(nodes[n - 1].z)) C.push([T, base]); }
+  C.sort((a, b) => a[0] - b[0]);
+  if (C.length === 1) return () => C[0][1];
+  const lerp = (a, b, sa, sb, s) => a[1] + (b[1] - a[1]) * (sb - sa ? (s - sa) / (sb - sa) : 0);
+  return s => {
+    if (closed && T) {
+      s = ((s % T) + T) % T;
+      if (s < C[0][0]) { const a = C[C.length - 1], b = C[0]; return lerp(a, b, a[0] - T, b[0], s); }
+      let k = 0; for (let i = 0; i < C.length; i++) if (C[i][0] <= s) k = i;
+      const a = C[k], b = k + 1 < C.length ? C[k + 1] : C[0], sb = k + 1 < C.length ? b[0] : b[0] + T;
+      return lerp(a, b, a[0], sb, s);
+    }
+    s = clamp(s, 0, T);
+    for (let i = 1; i < C.length; i++) if (C[i][0] >= s) return lerp(C[i - 1], C[i], C[i - 1][0], C[i][0], s);
+    return C[C.length - 1][1];
+  };
+}
+function pathZRange(o) {
+  const zs = (o.nodes || []).filter(n => isNum(n.z)).map(n => +n.z);
+  if (!o.closed) { if (!isNum(o.nodes?.[0]?.z)) zs.push(o.elev || 0); if (!isNum(o.nodes?.[o.nodes.length - 1]?.z)) zs.push(o.elev || 0); }
+  return zs.length ? [Math.min(...zs), Math.max(...zs)] : [o.elev || 0, o.elev || 0];
+}
+/* Ligne ouverte relevée en iso (chaque point à sa hauteur) */
+function liftedPathD(o) {
+  if (!isIso() || o.closed || !hasPathZ(o)) return null;
+  const W = wallLine(o), zf = pathZFn(o, W), e0 = o.elev || 0, v1 = unproj(0, -liftOfAlt(1));
+  return 'M' + ptsStr(W.pts.map((p, i) => { const z = zf(W.cum[i]) - e0; return [p[0] + v1[0] * z, p[1] + v1[1] * z]; })).replace(/ /g, 'L');
+}
+function zEditable(o) { return !!o && (o.kind === 'road' || ((o.kind === 'path' || o.kind === 'poly') && !o.closed) || !!terrainOf(o)); }
+function pathZSum(o) {
+  const U = S.doc.grid.unitName;
+  if (hasPathZ(o)) { const [a, b] = pathZRange(o); return `${rd(a)} → ${rd(b)} ${U}`; }
+  return o.elev ? `au sol ${rd(o.elev)} ${U}` : 'plat';
+}
+function pathHeightsBody(o, extra = '') {
+  const U = esc(S.doc.grid.unitName), list = (o.nodes || []).map((n, i) => isNum(n.z) ? `<div class="outrow"><span>▲ Nœud ${i + 1}</span><span class="grow"></span><input type="number" data-nz="${i}" value="${n.z}" step="0.25" style="width:64px"><span class="u">${U}</span><button data-nzdel="${i}" title="Retirer cette hauteur (le nœud suit ses voisins)">✕</button></div>` : '').join('');
+  return row(hasPathZ(o) ? 'Hauteur des extrémités' : 'Hauteur au sol', numIn('elev', o.elev, 'step="0.5" placeholder="0"') + `<span class="u">${U}${hasPathZ(o) ? ' (si elles n’ont pas de hauteur)' : ' (depuis l’étage)'}</span>`)
+    + (list || '') + extra
+    + `<p class="muted">Outil A : sélectionne un ou plusieurs nœuds, puis saisis leur <b>hauteur</b> dans la barre du haut. Entre deux nœuds, la hauteur varie régulièrement.</p>`;
+}
+function bindPathHeights(b, o) {
+  $$('[data-nz]', b).forEach(x => x.onchange = () => { const n = o.nodes?.[+x.dataset.nz]; if (!n) return; const v = parseFloat(x.value); x.onchange = null; x.blur(); if (isNum(v)) n.z = v; else delete n.z; markObj(o); commit(); });
+  $$('[data-nzdel]', b).forEach(x => x.onclick = () => { const n = o.nodes?.[+x.dataset.nzdel]; if (n) delete n.z; markObj(o); commit(); });
+}
+/* Barre de l'outil Nœuds : hauteur des nœuds sélectionnés */
+function nodeZBarHTML() {
+  const o = obj(S.vertexEdit), keys = [...nodeSelKeys()]; if (!zEditable(o) || !keys.length) return '';
+  const N = o.nodes || shapeNodes(o), zs = keys.map(k => { const n = N[nsplit(k)[1]]; return n && isNum(n.z) ? +n.z : null; });
+  const same = zs.every(z => z === zs[0]), v = same && zs[0] != null ? zs[0] : '';
+  return `<label title="Hauteur depuis l’étage. Vide = le nœud suit ses voisins">Hauteur <input type="number" id="nzIn" step="0.25" value="${v}" placeholder="${same ? 'auto' : 'mixte'}" style="width:60px"> ${esc(S.doc.grid.unitName)}</label><button id="nzAuto" title="Les nœuds sélectionnés suivent leurs voisins">Auto</button>`;
+}
+function bindNodeZBar(root) {
+  $('#nzIn', root)?.addEventListener('change', e => { const v = parseFloat(e.target.value); e.target.blur(); setNodeZ(isNum(v) ? v : null); });
+  $('#nzAuto', root)?.addEventListener('click', () => setNodeZ(null));
+}
+function setNodeZ(v) {
+  const o = obj(S.vertexEdit); if (!zEditable(o) || !canEdit(o) || S.nzBusy) return;
+  S.nzBusy = true; setTimeout(() => { S.nzBusy = false; }, 0);
+  const nodes = ensureNodes(o).nodes;
+  for (const k of nodeSelKeys()) { const n = nodes[nsplit(k)[1]]; if (!n) continue; if (v == null) delete n.z; else n.z = v; }
+  markObj(o); commit(); setTimeout(renderToolOptions, 0);
+}
+/* Étiquettes de hauteur sur la carte (objet sélectionné) */
+function nodeZOverlay() {
+  if (S.exporting || S.sel.size !== 1) return '';
+  const o = obj([...S.sel][0]); if (!o?.nodes || !zEditable(o)) return '';
+  const lay = layerLift(layerById(o.layer)), U = S.doc.grid.unitName; let h = '';
+  o.nodes.forEach(n => {
+    if (!isNum(n.z)) return; const q = W2S(n.x, n.y, lay + liftOfAlt(n.z)), t = `${rd(n.z)} ${U}`, w = 16 + t.length * 6.6;
+    h += `<g class="nzb" transform="translate(${rd(q[0] + 8)},${rd(q[1] - 24)})"><rect width="${rd(w)}" height="17" rx="8.5"/><path d="M6,12.5L9.5,5.5L13,12.5Z"/><text x="16" y="12.5">${esc(t)}</text></g>`;
+  });
+  return h ? `<g pointer-events="none">${h}</g>` : '';
+}
+
+/* ---------- 2. Relief Terrain ---------- */
+const terrainSmooth = t => t.smooth !== false && t.smooth !== 'false';
+function terrainOf(o) { return o && o.terrain && isClosed(o) ? o.terrain : null; }
+function newTerrain(o) {
+  const g = geomPts(o), c = g.length ? [g.reduce((a, p) => a + p[0], 0) / g.length, g.reduce((a, p) => a + p[1], 0) / g.length] : [0, 0];
+  return { pts: [[f1(c[0]), f1(c[1]), 3]], edge: 0, sides: true, contours: 1, mark: true };
+}
+/* Contour aplati avec la hauteur de chaque point (nœuds sans hauteur = hauteur des bords) */
+function terrainRing(o) {
+  const t = o.terrain, ed = +t.edge || 0, N = shapeNodes(o), n = N.length, P = [], Z = [];
+  const zOf = x => (isNum(x.z) ? +x.z : ed);
+  for (let i = 0; i < n; i++) {
+    const a = N[i], b = N[(i + 1) % n], straight = a.ox === a.x && a.oy === a.y && b.ix === b.x && b.iy === b.y, steps = straight ? 1 : 10;
+    for (let k = 0; k < steps; k++) { const tt = k / steps, p = k ? cubicAt(a, b, tt) : [a.x, a.y]; P.push(p); Z.push(zOf(a) + (zOf(b) - zOf(a)) * tt); }
+  }
+  const keep = P.map((p, i) => i === 0 || dist(p, P[i - 1]) > 0.5);
+  const P2 = P.filter((_, i) => keep[i]), Z2 = Z.filter((_, i) => keep[i]);
+  if (P2.length > 2 && dist(P2[0], P2[P2.length - 1]) < 0.5) { P2.pop(); Z2.pop(); }
+  return { P: P2, Z: Z2 };
+}
+function triArea2(a, b, c) { return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]); }
+function earClip(P, sg) {
+  const idx = P.map((_, i) => i), T = [];
+  const inTri = (p, a, b, c) => { const d1 = triArea2(a, b, p) * sg, d2 = triArea2(b, c, p) * sg, d3 = triArea2(c, a, p) * sg; return d1 > 1e-9 && d2 > 1e-9 && d3 > 1e-9; };
+  let guard = 0;
+  while (idx.length > 3 && guard++ < 20000) {
+    let cut = -1;
+    for (let k = 0; k < idx.length; k++) {
+      const a = idx[(k - 1 + idx.length) % idx.length], b = idx[k], c = idx[(k + 1) % idx.length];
+      if (triArea2(P[a], P[b], P[c]) * sg <= 1e-9) continue;
+      if (idx.some(j => j !== a && j !== b && j !== c && inTri(P[j], P[a], P[b], P[c]))) continue;
+      T.push([a, b, c]); cut = k; break;
+    }
+    if (cut < 0) { T.push([idx[0], idx[1], idx[2]]); cut = 1; } // contour dégénéré : on avance quand même
+    idx.splice(cut, 1);
+  }
+  if (idx.length === 3) T.push([idx[0], idx[1], idx[2]]);
+  return T;
+}
+const TERRAIN_CACHE = new Map();
+
+/* Maillage du terrain : contour + points de hauteur (+ en mode lissé, une grille de points dont la hauteur
+   vient d'une spline de plaque mince qui passe par tous les points de contrôle) */
+function terrainMesh(o) {
+  const t = terrainOf(o); if (!t) return null;
+  const smooth = terrainSmooth(t), u = ppu();
+  const sig = JSON.stringify([o.kind, o.nodes || o.pts || [o.cx, o.cy, o.w, o.h, o.rot], t.pts, t.edge, smooth, u]);
+  const c = TERRAIN_CACHE.get(o.id); if (c && c.sig === sig) return c.mesh;
+  let { P, Z } = terrainRing(o); if (P.length < 3) return null;
+  const area = Math.abs(polyArea(P)), sp = smooth ? Math.max(1.5 * u, Math.sqrt(area / 450)) : 0;
+  if (smooth) { // bords découpés au pas de la grille
+    const P2 = [], Z2 = [];
+    for (let i = 0; i < P.length; i++) {
+      const a = P[i], b = P[(i + 1) % P.length], za = Z[i], zb = Z[(i + 1) % P.length], k = Math.ceil(dist(a, b) / sp);
+      for (let j = 0; j < k; j++) { const f = j / k; P2.push([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]); Z2.push(za + (zb - za) * f); }
+    }
+    P = P2; Z = Z2;
+  }
+  const sg = polyArea(P) > 0 ? 1 : -1, V = P.map((p, i) => [p[0], p[1], Z[i]]), nb = V.length, ring = V.slice();
+  let T = earClip(P, sg);
+  const insert = q => {
+    if (V.some(v => Math.hypot(v[0] - q[0], v[1] - q[1]) < 1)) return -1;
+    const k = T.findIndex(([a, b, c]) => triArea2(V[a], V[b], q) * sg >= -1e-6 && triArea2(V[b], V[c], q) * sg >= -1e-6 && triArea2(V[c], V[a], q) * sg >= -1e-6);
+    if (k < 0) return -1;
+    const m = V.push([q[0], q[1], q[2]]) - 1, [a, b, c] = T[k];
+    T.splice(k, 1, [a, b, m], [b, c, m], [c, a, m]); return m;
+  };
+  const ctrlPts = (t.pts || []).filter(q => isNum(q[0]) && isNum(q[1])).map(q => [q[0], q[1], +q[2] || 0]);
+  for (const q of ctrlPts) insert(q);
+  const steiner = [];
+  if (smooth) {
+    const bb = bboxOf(P), h = sp * Math.sqrt(3) / 2;
+    for (let y = bb[1] + h / 2, row = 0; y < bb[3]; y += h, row++) for (let x = bb[0] + (row % 2 ? sp : sp / 2); x < bb[2]; x += sp) {
+      const q = [x, y, 0]; if (!pip(x, y, P)) continue;
+      if (ctrlPts.some(c => Math.hypot(c[0] - x, c[1] - y) < sp * 0.6)) continue;
+      let near = false; for (let i = 0; i < nb && !near; i++) if (segDist(q, P[i], P[(i + 1) % nb]).d < sp * 0.45) near = true; if (near) continue;
+      const m = insert(q); if (m >= 0) steiner.push(m);
+    }
+  }
+  T = T.filter(([a, b, c]) => Math.abs(triArea2(V[a], V[b], V[c])) > 1e-6);
+  // retournements de Lawson (triangles bien formés), sans toucher au contour
+  const border = new Set(); for (let i = 0; i < nb; i++) { const j = (i + 1) % nb; border.add(Math.min(i, j) + ':' + Math.max(i, j)); }
+  const inCirc = (a, b, c, d) => {
+    const ax = a[0] - d[0], ay = a[1] - d[1], bx = b[0] - d[0], by = b[1] - d[1], cx = c[0] - d[0], cy = c[1] - d[1];
+    return ((ax * ax + ay * ay) * (bx * cy - cx * by) - (bx * bx + by * by) * (ax * cy - cx * ay) + (cx * cx + cy * cy) * (ax * by - bx * ay)) * sg > 1e-6 * (ax * ax + ay * ay + 1);
+  };
+  for (let pass = 0; pass < 80; pass++) {
+    const E = new Map(); let flipped = false;
+    T.forEach((tr, ti) => { for (let e = 0; e < 3; e++) { const a = tr[e], b = tr[(e + 1) % 3], key = Math.min(a, b) + ':' + Math.max(a, b); (E.get(key) || E.set(key, []).get(key)).push(ti); } });
+    const done = new Set();
+    for (const [key, L] of E) {
+      if (L.length !== 2 || border.has(key) || done.has(L[0]) || done.has(L[1])) continue;
+      const [x, y] = key.split(':').map(Number), t1 = T[L[0]], t2 = T[L[1]];
+      const a = t1.find(v => v !== x && v !== y), b = t2.find(v => v !== x && v !== y), ia = t1.indexOf(a), p = t1[(ia + 1) % 3], q = t1[(ia + 2) % 3];
+      if (!inCirc(V[a], V[p], V[q], V[b])) continue;
+      if (triArea2(V[a], V[p], V[b]) * sg <= 1e-6 || triArea2(V[a], V[b], V[q]) * sg <= 1e-6) continue; // quadrilatère concave
+      T[L[0]] = [a, p, b]; T[L[1]] = [a, b, q]; done.add(L[0]); done.add(L[1]); flipped = true;
+    }
+    if (!flipped) break;
+  }
+  if (smooth && steiner.length) {
+    const step = Math.max(1, Math.ceil(nb / 90)), ctrl = [];
+    for (let i = 0; i < nb; i += step) ctrl.push(ring[i]);
+    ctrl.push(...ctrlPts);
+    const zs = ctrl.map(v => v[2]), zmin = Math.min(...zs), zmax = Math.max(...zs), f = zmax - zmin > 1e-6 ? tpsFit(ctrl) : null;
+    for (const m of steiner) V[m][2] = f ? clamp(f(V[m][0], V[m][1]), zmin, zmax) : zmin;
+  }
+  const mesh = { V, T, ring, sg };
+  TERRAIN_CACHE.set(o.id, { sig, mesh }); return mesh;
+}
+/* Surface lissée : spline de plaque mince passant exactement par les points de contrôle */
+function tpsFit(P) {
+  const n = P.length; if (n < 3) return null;
+  const mx = P.reduce((a, p) => a + p[0], 0) / n, my = P.reduce((a, p) => a + p[1], 0) / n;
+  const sc = Math.max(1, ...P.map(p => Math.max(Math.abs(p[0] - mx), Math.abs(p[1] - my))));
+  const X = P.map(p => [(p[0] - mx) / sc, (p[1] - my) / sc]), U = r2 => (r2 > 1e-12 ? r2 * Math.log(r2) * 0.5 : 0);
+  const N = n + 3, A = Array.from({ length: N }, () => new Float64Array(N + 1));
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j < n; j++) { const dx = X[i][0] - X[j][0], dy = X[i][1] - X[j][1]; A[i][j] = U(dx * dx + dy * dy); }
+    A[i][n] = A[n][i] = 1; A[i][n + 1] = A[n + 1][i] = X[i][0]; A[i][n + 2] = A[n + 2][i] = X[i][1]; A[i][N] = P[i][2];
+  }
+  for (let c = 0; c < N; c++) { // élimination de Gauss avec pivot partiel
+    let piv = c; for (let r = c + 1; r < N; r++) if (Math.abs(A[r][c]) > Math.abs(A[piv][c])) piv = r;
+    if (Math.abs(A[piv][c]) < 1e-12) return null;
+    [A[c], A[piv]] = [A[piv], A[c]];
+    for (let r = 0; r < N; r++) { if (r === c) continue; const f = A[r][c] / A[c][c]; if (!f) continue; for (let k = c; k <= N; k++) A[r][k] -= f * A[c][k]; }
+  }
+  const w = A.map((row, i) => row[N] / row[i]);
+  return (x, y) => {
+    const qx = (x - mx) / sc, qy = (y - my) / sc; let z = w[n] + w[n + 1] * qx + w[n + 2] * qy;
+    for (let i = 0; i < n; i++) { const dx = qx - X[i][0], dy = qy - X[i][1]; z += w[i] * U(dx * dx + dy * dy); }
+    return z;
+  };
+}
+function terrainRange(o) {
+  const t = terrainOf(o); if (!t) return null;
+  const zs = [+t.edge || 0, ...(t.pts || []).map(p => +p[2] || 0), ...(o.nodes || []).filter(n => isNum(n.z)).map(n => +n.z)];
+  return [Math.min(...zs), Math.max(...zs)];
+}
+function terrainZAt(o, p) {
+  const M = terrainMesh(o); if (!M) return terrainOf(o)?.edge || 0;
+  for (const [a, b, c] of M.T) {
+    const A = M.V[a], B = M.V[b], C = M.V[c], d = triArea2(A, B, C); if (!d) continue;
+    const w1 = triArea2(p, B, C) / d, w2 = triArea2(A, p, C) / d, w3 = 1 - w1 - w2;
+    if (w1 >= -1e-6 && w2 >= -1e-6 && w3 >= -1e-6) return w1 * A[2] + w2 * B[2] + w3 * C[2];
+  }
+  return +terrainOf(o).edge || 0;
+}
+function terrainColor(o) { const s = o.style || {}; return o.kind === 'proc' ? (o.gen?.bg || '#9aa3ad') : (s.fillMode && s.fillMode !== 'none' ? s.fill : '#b8c0c9'); }
+/* Vue iso : triangles relevés et ombrés, côtés jusqu'au sol */
+function terrainIso(o, ctx) {
+  const M = terrainMesh(o); if (!M) return null;
+  const { P, faceFill, id, baseOp, st } = ctx, t = o.terrain, fa = floorAlt(layerById(o.layer)?.floor), u = ppu(), F = f1;
+  const v1 = unproj(0, -liftOfAlt(1)), L = p => [p[0] + v1[0] * p[2], p[1] + v1[1] * p[2]];
+  const col = terrainColor(o), hz = unproj(-0.5, -1), hl = Math.hypot(hz[0], hz[1]) || 1, lgt = [hz[0] / hl * 0.6, hz[1] / hl * 0.6, 0.8];
+  const tris = M.T.map(([a, b, c]) => {
+    const A = M.V[a], B = M.V[b], C = M.V[c];
+    const e1 = [B[0] - A[0], B[1] - A[1], (B[2] - A[2]) * u], e2 = [C[0] - A[0], C[1] - A[1], (C[2] - A[2]) * u];
+    let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]]; const nl = Math.hypot(...n) || 1; n = n.map(v => v / nl); if (n[2] < 0) n = n.map(v => -v);
+    const lam = n[0] * lgt[0] + n[1] * lgt[1] + n[2] * lgt[2], zm = (A[2] + B[2] + C[2]) / 3;
+    const fill = shade(st.heightView ? heightColor(fa + zm) : col, clamp((lam - 0.8) * 1.1, -0.32, 0.3));
+    const cen = [(A[0] + B[0] + C[0]) / 3, (A[1] + B[1] + C[1]) / 3];
+    return { depth: proj(cen[0], cen[1])[1], svg: `<polygon${id} points="${P([L(A), L(B), L(C)])}" fill="${fill}" stroke="${fill}" stroke-width="0.7" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>` };
+  }).sort((p, q) => p.depth - q.depth);
+  const sides = [];
+  const RG = M.ring;
+  if (t.sides !== false) for (let i = 0; i < RG.length; i++) {
+    const A = RG[i], B = RG[(i + 1) % RG.length]; if (A[2] <= 0.01 && B[2] <= 0.01) continue;
+    const dx = B[0] - A[0], dy = B[1] - A[1], l = Math.hypot(dx, dy) || 1, out = M.sg > 0 ? [dy / l, -dx / l] : [-dy / l, dx / l];
+    if (proj(out[0], out[1])[1] <= 0.001) continue;
+    const z0 = Math.max(0, A[2]), z1 = Math.max(0, B[2]), fill = faceFill(st.heightView ? heightColor(fa + Math.max(z0, z1)) : col, out);
+    sides.push({ depth: proj((A[0] + B[0]) / 2, (A[1] + B[1]) / 2)[1], svg: `<polygon${id} points="${P([L([A[0], A[1], 0]), L([B[0], B[1], 0]), L([B[0], B[1], z1]), L([A[0], A[1], z0])])}" fill="${fill}" stroke="${fill}" stroke-width="0.7" vector-effect="non-scaling-stroke"/>` });
+  }
+  sides.sort((p, q) => p.depth - q.depth);
+  const svg = tris.map(x => x.svg).join('') + sides.map(x => x.svg).join('');
+  const ring = RG.map(v => [v[0], v[1]]), c = [ring.reduce((a, p) => a + p[0], 0) / ring.length, ring.reduce((a, p) => a + p[1], 0) / ring.length];
+  const [z0, z1] = terrainRange(o); void F;
+  return { depth: proj(c[0], c[1])[1], svg: baseOp < 1 ? `<g opacity="${baseOp}">${svg}</g>` : svg, fp: ring, z: [t.sides !== false ? Math.min(0, z0) : z0, z1] };
+}
+/* Vue de dessus : courbes de niveau, cotes des points, couleurs de hauteur */
+function terrainTop(o) {
+  const M = terrainMesh(o); if (!M) return '';
+  const t = o.terrain, st = S.doc.settings, fa = floorAlt(layerById(o.layer)?.floor), u = ppu(); let h = '';
+  if (st.heightView) h += M.T.map(([a, b, c]) => { const A = M.V[a], B = M.V[b], C = M.V[c], col = heightColor(fa + (A[2] + B[2] + C[2]) / 3); return `<polygon points="${ptsStr([A, B, C])}" fill="${col}" stroke="${col}" stroke-width="0.6" vector-effect="non-scaling-stroke" pointer-events="none"/>`; }).join('');
+  const step = +t.contours || 0, [zmin, zmax] = terrainRange(o);
+  if (step > 0 && (zmax - zmin) / step < 400) {
+    const minor = [], major = [];
+    for (let k = Math.ceil(zmin / step + 1e-9); k * step < zmax - 1e-9; k++) {
+      const lv = k * step, segs = [];
+      for (const [a, b, c] of M.T) {
+        const tri = [M.V[a], M.V[b], M.V[c]], pts = [];
+        for (let e = 0; e < 3; e++) { const p = tri[e], q = tri[(e + 1) % 3]; if ((p[2] - lv) * (q[2] - lv) < 0) { const f = (lv - p[2]) / (q[2] - p[2]); pts.push([p[0] + (q[0] - p[0]) * f, p[1] + (q[1] - p[1]) * f]); } }
+        if (pts.length === 2) segs.push(`M${f1(pts[0][0])},${f1(pts[0][1])}L${f1(pts[1][0])},${f1(pts[1][1])}`);
+      }
+      (k % 5 === 0 ? major : minor).push(segs.join(''));
+    }
+    const lc = st.heightView ? '#000' : shade(terrainColor(o), -0.55);
+    if (minor.join('')) h += `<path d="${minor.join('')}" fill="none" stroke="${lc}" stroke-opacity=".45" stroke-width="1" vector-effect="non-scaling-stroke" pointer-events="none"/>`;
+    if (major.join('')) h += `<path d="${major.join('')}" fill="none" stroke="${lc}" stroke-opacity=".7" stroke-width="1.8" vector-effect="non-scaling-stroke" pointer-events="none"/>`;
+  }
+  if (t.mark !== false) {
+    const sz = 0.3 * u, U = esc(S.doc.grid.unitName);
+    for (const p of t.pts || []) h += `<g transform="translate(${f1(p[0])},${f1(p[1])})" pointer-events="none"><path d="M0,${rd(-sz)}L${rd(sz * 0.9)},${rd(sz * 0.6)}L${rd(-sz * 0.9)},${rd(sz * 0.6)}Z" fill="#222" stroke="#fff" stroke-width="${rd(sz * 0.2)}"/><text x="${rd(sz * 1.3)}" y="${rd(sz * 0.55)}" font-family="${FONT.replace(/"/g, "'")}" font-size="${rd(u * 0.5)}" font-weight="600" fill="#222" stroke="#fff" stroke-width="${rd(u * 0.12)}" paint-order="stroke">${rd(+p[2] || 0)} ${U}</text></g>`;
+  }
+  return h;
+}
+/* Poignées des points de hauteur (objet sélectionné, outil Sélection) */
+function terrainHandles() {
+  if (S.exporting || S.mode !== 'edit' || S.tool !== 'select' || S.sel.size !== 1) return '';
+  const o = obj([...S.sel][0]), t = terrainOf(o); if (!t || !canEdit(o)) return '';
+  const lay = layerLift(layerById(o.layer)), U = esc(S.doc.grid.unitName);
+  return (t.pts || []).map((p, i) => {
+    const q = W2S(p[0], p[1], lay + liftOfAlt(+p[2] || 0)), on = S.hptSel?.id === o.id && S.hptSel.i === i, lab = isIso() || t.mark === false; // en vue de dessus, la cote de la carte suffit
+    return `<g class="hpt${on ? ' on' : ''}" data-hpt="${i}" data-oid="${o.id}" transform="translate(${rd(q[0])},${rd(q[1])})"><circle r="7"/>${lab ? `<text x="11" y="4">${rd(+p[2] || 0)} ${U}</text>` : ''}</g>`;
+  }).join('');
+}
+function terrainDown(e, sp) {
+  if (S.mode !== 'edit') return false;
+  if (S.hptAdd) {
+    const o = obj(S.hptAdd); S.hptAdd = null; $('#stage').classList.remove('hptadd');
+    if (!terrainOf(o) || !canEdit(o)) return true;
+    const w = snap(S2W(sp[0], sp[1], layerLift(layerById(o.layer)))), M = terrainMesh(o);
+    if (!M || !pip(w[0], w[1], M.ring)) { toast('Le point doit être dans la forme'); return true; }
+    const z = Math.round((terrainZAt(o, w) + 2) * 4) / 4;
+    o.terrain.pts = [...(o.terrain.pts || []), [f1(w[0]), f1(w[1]), z]];
+    S.hptSel = { id: o.id, i: o.terrain.pts.length - 1 }; markObj(o); commit();
+    setTimeout(() => { const el = $(`#tabBody [data-hz="${S.hptSel.i}"]`); if (el) { openSecOf(el); el.focus(); el.select(); } }, 40);
+    return true;
+  }
+  const hp = e.target.closest?.('[data-hpt]'); if (!hp) return false;
+  const o = obj(hp.dataset.oid), i = +hp.dataset.hpt; if (!terrainOf(o)) return false;
+  if (e.altKey) { o.terrain.pts.splice(i, 1); S.hptSel = null; markObj(o); commit(); toast('Point de hauteur retiré'); return true; }
+  S.hptSel = { id: o.id, i }; S.drag = { type: 'hpt', id: o.id, i }; refreshProps(); scheduleRender();
+  return true;
+}
+function terrainDrag(d, sp) {
+  const o = obj(d.id), p = o?.terrain?.pts?.[d.i]; if (!p) return;
+  const w = snap(S2W(sp[0], sp[1], layerLift(layerById(o.layer)) + liftOfAlt(+p[2] || 0)));
+  p[0] = f1(w[0]); p[1] = f1(w[1]); markObj(o); scheduleRender();
+}
+function startAddHpt(o) {
+  if (!terrainOf(o)) return; if (S.tool !== 'select') setTool('select');
+  S.sel = new Set([o.id]); S.hptAdd = o.id; $('#stage').classList.add('hptadd'); scheduleRender();
+  toast('Clique dans la forme pour placer le point de hauteur (Échap : annuler)', 3000);
+}
+function cancelAddHpt() { if (!S.hptAdd) return false; S.hptAdd = null; $('#stage').classList.remove('hptadd'); return true; }
+/* Transformation des points de hauteur avec la forme (déplacer, tourner, redimensionner) */
+function mapTerrain(o, O, f) { if (O?.terrain?.pts) o.terrain = { ...O.terrain, pts: O.terrain.pts.map(p => { const q = f([p[0], p[1]]); return [f1(q[0]), f1(q[1]), p[2]]; }) }; }
+/* Panneau Propriétés */
+function terrainSection(o) {
+  const t = o.terrain, U = esc(S.doc.grid.unitName), [z0, z1] = terrainRange(o);
+  const list = (t.pts || []).map((p, i) => `<div class="outrow${S.hptSel?.id === o.id && S.hptSel.i === i ? ' on' : ''}" data-hrow="${i}"><span>▲ Point ${i + 1}</span><span class="grow"></span><input type="number" data-hz="${i}" value="${+p[2] || 0}" step="0.25" style="width:64px"><span class="u">${U}</span><button data-hdel="${i}" title="Retirer ce point (Alt+clic sur la poignée)">✕</button></div>`).join('');
+  return `<div class="sub">Terrain</div>`
+    + (list || '<p class="muted">Aucun point de hauteur.</p>')
+    + `<div class="btnrow"><button id="hptAdd" class="primary">＋ Ajouter un point de hauteur</button></div>`
+    + row('Surface', selIn('terrain.smooth', terrainSmooth(t) ? 'true' : 'false', { true: 'Lissée (collines)', false: 'Facettes planes' }))
+    + row('Hauteur des bords', numIn('terrain.edge', t.edge ?? 0, 'step="0.25"') + `<span class="u">${U} · nœuds du contour sans hauteur</span>`)
+    + row('Courbes de niveau', numIn('terrain.contours', t.contours ?? 1, 'min="0" step="0.5"') + `<span class="u">${U} entre deux courbes (0 = aucune)</span>`)
+    + row('Côtés pleins', chkIn('terrain.sides', t.sides !== false) + '<span class="u">jusqu’au sol de l’étage (iso)</span>')
+    + row('Cotes des points', chkIn('terrain.mark', t.mark !== false))
+    + `<div class="kv"><span>Hauteurs</span><b>${rd(z0)} → ${rd(z1)} ${U}</b></div>`
+    + `<p class="muted">Glisse les points (outil Sélection) ; Alt+clic pour en retirer un. Les nœuds du contour reçoivent aussi une hauteur avec l’outil A. La surface passe par tous les points : lissée comme des collines, ou en facettes planes (rampes, plateformes).</p>`;
+}
+function bindTerrainProps(b, o) {
+  $('#hptAdd', b)?.addEventListener('click', () => startAddHpt(o));
+  $$('[data-hz]', b).forEach(x => {
+    x.onchange = () => { const p = o.terrain?.pts?.[+x.dataset.hz], v = parseFloat(x.value); x.onchange = null; x.blur(); if (p && isNum(v)) { p[2] = v; markObj(o); commit(); } };
+    x.onfocus = () => { S.hptSel = { id: o.id, i: +x.dataset.hz }; scheduleRender(); };
+  });
+  $$('[data-hdel]', b).forEach(x => x.onclick = () => { o.terrain.pts.splice(+x.dataset.hdel, 1); S.hptSel = null; markObj(o); commit(); });
+}
+
+/* ===== Carrefours (routes v2) =====
+   Un carrefour est un objet à part (kind 'junction', centre x/y). Les routes s'y rattachent par leurs extrémités :
+   road.jS (départ) / road.jE (arrivée) = id du carrefour. Chaque extrémité rattachée forme un « bras » : son origine
+   est le bout de l'axe de la route, sa direction la tangente vers l'intérieur de la route. Le carrefour dessine la
+   chaussée commune (bordures arrondies), les trottoirs d'angle, les lignes d'arrêt et les passages piétons ;
+   les routes sont coupées à l'entrée du carrefour. */
+const JUNC_DEF = { curbR: 5, rule: 'none', cross: false, crossW: 4 };
+const RULE_OPTS = { none: 'Sans marquage (priorité à droite)', yield: 'Cédez-le-passage', stop: 'Stop', lights: 'Feux tricolores' };
+const jp = (J, k) => J[k] ?? JUNC_DEF[k];
+const prioSet = J => new Set([].concat(J.prio || []));
+const J_CAPTURE = 25; // m : au-delà, une extrémité n'est plus considérée comme rattachée
+
+const v2 = { add: (p, v, k = 1) => [p[0] + v[0] * k, p[1] + v[1] * k], sub: (p, q) => [p[0] - q[0], p[1] - q[1]], dot: (p, q) => p[0] * q[0] + p[1] * q[1] };
+function lineX(p, d, q, e) {
+  const den = d[0] * e[1] - d[1] * e[0]; if (Math.abs(den) < 1e-9) return null;
+  const t = ((q[0] - p[0]) * e[1] - (q[1] - p[1]) * e[0]) / den; return [p[0] + d[0] * t, p[1] + d[1] * t];
+}
+function roadEndPt(o, end, W = wallLine(o)) { return end === 'S' ? W.pts[0] : W.pts[W.pts.length - 1]; }
+function junctionOf(o, end) { const J = obj(o['j' + end]); return J && J.kind === 'junction' ? J : null; }
+
+/* ---------- Bras ---------- */
+function junctionArms(J) {
+  const out = [], u = ppu(), C = [J.x, J.y];
+  for (const id of layerById(J.layer)?.items || []) {
+    const o = obj(id); if (!o || o.kind !== 'road' || o.closed) continue;
+    for (const end of ['S', 'E']) if (o['j' + end] === J.id) {
+      const W = wallLine(o); if (W.total < 1) continue;
+      const del = Math.min(W.total / 2, 0.6 * u), s0 = end === 'S' ? 0 : W.total, s1 = end === 'S' ? del : W.total - del;
+      const O = wallPointAt(W, s0), p1 = wallPointAt(W, s1), l = dist(O, p1) || 1, d = [(p1[0] - O[0]) / l, (p1[1] - O[1]) / l];
+      const P = roadProfile(o), sgn = end === 'S' ? 1 : -1;
+      const K = v2.add(O, d, 15 * u), th = Math.atan2(K[1] - C[1], K[0] - C[0]);
+      out.push({ o, end, sgn, O, d, n: [-d[1], d[0]], P, len: W.total, th,
+        wp: (sgn > 0 ? P.R : -P.L) * u, wm: (sgn > 0 ? -P.L : P.R) * u, sp: (sgn > 0 ? P.wr : P.wl) * u, sm: (sgn > 0 ? P.wl : P.wr) * u });
+    }
+  }
+  return out.sort((a, b) => a.th - b.th);
+}
+
+/* ---------- Géométrie (mise en cache) ---------- */
+const JGEOM = new Map();
+function junctionGeom(J) {
+  const arms = junctionArms(J), u = ppu();
+  const sig = JSON.stringify([J.x, J.y, J.shape, isRound(J) ? ['ro', 'ringW', 'split', 'splitW', 'splitL', 'curbR'].map(k => jr(J, k)) : 0, jp(J, 'curbR'), jp(J, 'cross'), jp(J, 'crossW'), u, arms.map(a => [a.o.id, a.end, a.O.map(Math.round), a.d.map(v => +v.toFixed(3)), a.wp, a.wm, a.sp, a.sm, Math.round(a.len)])]);
+  const c = JGEOM.get(J.id); if (c && c.sig === sig) return c.g;
+  const g = isRound(J) ? computeRoundabout(J, arms) : computeJunction(J, arms); JGEOM.set(J.id, { sig, g }); return g;
+}
+function arcPts(Q, A, B, r0, r1, steps) {
+  const a0 = Math.atan2(A[1] - Q[1], A[0] - Q[0]); let sw = Math.atan2(B[1] - Q[1], B[0] - Q[0]) - a0;
+  while (sw > Math.PI) sw -= 2 * Math.PI; while (sw < -Math.PI) sw += 2 * Math.PI;
+  const n = steps || Math.max(4, Math.ceil(Math.abs(sw) / (Math.PI / 18))), out = [];
+  for (let k = 0; k <= n; k++) { const t = k / n, a = a0 + sw * t, r = r0 + (r1 - r0) * t; out.push([Q[0] + Math.cos(a) * r, Q[1] + Math.sin(a) * r]); }
+  return out;
+}
+function computeJunction(J, arms) {
+  const u = ppu(), R = Math.max(0.5, +jp(J, 'curbR') || 5) * u, C = [J.x, J.y], n = arms.length, { add, sub, dot } = v2;
+  if (!n) return { arms, poly: [], walks: [], E: [], C };
+  const corners = [];
+  if (n >= 2) for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n, a = arms[i], b = arms[j];
+    let phi = Math.atan2(b.d[1], b.d[0]) - Math.atan2(a.d[1], a.d[0]); while (phi <= 1e-6) phi += 2 * Math.PI; while (phi > 2 * Math.PI) phi -= 2 * Math.PI;
+    let c = { type: 'line', i, j };
+    if (phi < Math.PI - 0.12 && phi > 0.2) {
+      const Q = lineX(add(a.O, a.n, a.wp + R), a.d, add(b.O, b.n, -(b.wm + R)), b.d);
+      if (Q) { const Ti = add(Q, a.n, -R), Tj = add(Q, b.n, R), ti = dot(sub(Ti, a.O), a.d), tj = dot(sub(Tj, b.O), b.d); if (ti > 0 && tj > 0 && ti < a.len + 20 * u && tj < b.len + 20 * u) c = { type: 'arc', i, j, Q, Ti, Tj, ti, tj }; }
+    }
+    corners.push(c);
+  }
+  // recul de chaque bras : là où finit l'arrondi de bordure ; + place pour le passage piéton et la ligne d'arrêt
+  const cw = (+jp(J, 'crossW') || 4) * u, extra = (jp(J, 'cross') ? cw / u + 2.2 : 1.4) * u;
+  const S0 = arms.map((a, i) => { let s = 0.5 * u; for (const c of corners) if (c.type === 'arc') { if (c.i === i) s = Math.max(s, c.ti); if (c.j === i) s = Math.max(s, c.tj); } return s; });
+  // bras côte à côte (chaussées séparées) : même recul
+  for (const c of corners) if (c.type === 'line' && n > 1) { const a = arms[c.i], b = arms[c.j]; if (dot(a.d, b.d) > 0.9) { const m = Math.max(S0[c.i], S0[c.j]); S0[c.i] = S0[c.j] = m; } }
+  const E = S0.map((s, i) => Math.min(s + extra, Math.max(s, arms[i].len))); // pas plus loin que le bout de la route
+  const end = (i, side, w) => add(add(arms[i].O, arms[i].d, E[i]), arms[i].n, side * w);
+  const poly = [], walks = [];
+  if (n === 1) { // impasse : fin arrondie derrière le bout de la route
+    const a = arms[0], r = Math.max(a.wp, a.wm), a0 = Math.atan2(a.n[1], a.n[0]), cap = [];
+    for (let k = 0; k <= 12; k++) { const t = a0 + Math.PI * k / 12; cap.push([a.O[0] + Math.cos(t) * r, a.O[1] + Math.sin(t) * r]); }
+    poly.push(end(0, -1, a.wm), end(0, 1, a.wp), ...cap);
+  } else for (let i = 0; i < n; i++) {
+    const a = arms[i], c = corners[i], b = arms[c.j];
+    poly.push(end(i, -1, a.wm), end(i, 1, a.wp));
+    if (c.type === 'arc') poly.push(...arcPts(c.Q, c.Ti, c.Tj, R, R));
+    // trottoir d'angle
+    if (a.sp || b.sm) {
+      const inner = [end(i, 1, a.wp), ...(c.type === 'arc' ? arcPts(c.Q, c.Ti, c.Tj, R, R) : []), end(c.j, -1, b.wm)];
+      const outer = c.type === 'arc'
+        ? [end(c.j, -1, b.wm + b.sm), ...arcPts(c.Q, c.Ti, c.Tj, Math.max(0.3 * u, R - a.sp), Math.max(0.3 * u, R - b.sm)).reverse(), end(i, 1, a.wp + a.sp)]
+        : [end(c.j, -1, b.wm + b.sm), end(i, 1, a.wp + a.sp)];
+      walks.push({ pts: [...inner, ...outer], i, j: c.j, arc: c.type === 'arc', inner });
+    }
+  }
+  return { arms, corners, poly, walks, E, S0, C, cw };
+}
+/* Longueur à masquer au bout d'une route rattachée */
+function roadTrimLen(o, end) {
+  const J = junctionOf(o, end); if (!J) return 0;
+  const g = junctionGeom(J), k = g.arms.findIndex(a => a.o.id === o.id && a.end === end);
+  return k >= 0 ? g.E[k] : 0;
+}
+function trimLine(W, s0, s1) {
+  const pts = wallExtract(W, s0, s1), cum = [0];
+  for (let i = 1; i < pts.length; i++) cum.push(cum[i - 1] + dist(pts[i], pts[i - 1]));
+  return { pts, cum, total: cum[cum.length - 1], closed: false, segStart: [], segLen: [], off: s0 };
+}
+
+/* ---------- Rendu ---------- */
+function junctionSVG(J, id, X) {
+  const g = junctionGeom(J); if (g.round) return roundaboutSVG(J, g, id, X);
+  if (!g.poly.length) return `<circle${id} cx="${f1(J.x)}" cy="${f1(J.y)}" r="${rd(1.5 * ppu())}" fill="#888" fill-opacity=".5" stroke="#555" stroke-dasharray="4 3" pointer-events="all"/>`;
+  const u = ppu(), r0 = g.arms[0].o, s = r0.style || {}, hv = S.doc.settings.heightView, iso = isIso();
+  const road = s.fill || ROAD_STYLE.fill, mark = s.mark || ROAD_STYLE.mark, walkC = s.walk || ROAD_STYLE.walk, curb = Math.max(0, +rp(r0, 'curbH') || 0);
+  const base = floorAlt(layerById(J.layer)?.floor) + (J.elev || 0), hitA = X ? '' : ' pointer-events="all"';
+  const v1 = iso ? unproj(0, -liftOfAlt(1)) : [0, 0], lift = (P, z) => (iso && z ? P.map(p => [p[0] + v1[0] * z, p[1] + v1[1] * z]) : P);
+  const D = P => 'M' + ptsStr(P).replace(/ /g, 'L') + 'Z';
+  let low = '', carr = '', marks = '', raised = '';
+  carr += `<path${id} d="${D(g.poly)}" fill="${hv ? heightColor(base) : road}" stroke="${hv ? heightColor(base) : road}" stroke-width="0.8" vector-effect="non-scaling-stroke" stroke-linejoin="round"${hitA}/>`;
+  for (const w of g.walks) {
+    if (hv) { raised += `<path${id} d="${D(lift(w.pts, curb))}" fill="${heightColor(base + curb)}" stroke="none"${hitA}/>`; continue; }
+    if (iso && curb) low += `<path d="${D(w.pts)}" fill="${shade(walkC, -0.38)}" stroke="none"/>`;
+    raised += `<path${id} d="${D(lift(w.pts, curb))}" fill="${walkC}" stroke="${shade(walkC, -0.3)}" stroke-width="${rd(0.12 * u)}" stroke-linejoin="round"${hitA}/>`;
+  }
+  if (!hv) {
+    const rule = jp(J, 'rule'), quad = (a, t0, t1, l0, l1) => [v2.add(v2.add(a.O, a.d, t0), a.n, l0), v2.add(v2.add(a.O, a.d, t1), a.n, l0), v2.add(v2.add(a.O, a.d, t1), a.n, l1), v2.add(v2.add(a.O, a.d, t0), a.n, l1)];
+    g.arms.forEach((a, i) => {
+      // passage piéton : bandes parallèles à la route, juste à l'entrée du carrefour
+      if (jp(J, 'cross')) { const t0 = g.S0[i] + 0.6 * u; for (let l = -a.wm + 0.3 * u; l + 0.5 * u <= a.wp - 0.29 * u; l += u) marks += `<polygon points="${ptsStr(quad(a, t0, t0 + g.cw, l, l + 0.5 * u))}" fill="${mark}" pointer-events="none"/>`; }
+      if (rule === 'none' || prioSet(J).has(a.o.id)) return;
+      // voies entrantes : côté -n pour une route à double sens ; tout le bras pour un sens unique qui arrive
+      let lo, hi; if (a.P.one) { if (a.sgn > 0) return; lo = -a.wm; hi = a.wp; } else { lo = -a.wm; hi = -(a.P.med / 2) * u; }
+      const tl = g.E[i] - 0.6 * u;
+      if (rule === 'stop') marks += `<polygon points="${ptsStr(quad(a, tl - 0.25 * u, tl + 0.25 * u, lo + 0.1 * u, hi))}" fill="${mark}" pointer-events="none"/>`;
+      else if (rule === 'yield') for (let l = lo + 0.1 * u; l < hi - 0.2 * u; l += u) marks += `<polygon points="${ptsStr(quad(a, tl - 0.25 * u, tl + 0.25 * u, l, Math.min(hi, l + 0.55 * u)))}" fill="${mark}" pointer-events="none"/>`;
+      else if (rule === 'lights') {
+        marks += `<polygon points="${ptsStr(quad(a, tl - 0.1 * u, tl + 0.1 * u, lo + 0.1 * u, hi))}" fill="${mark}" pointer-events="none"/>`;
+        const p = v2.add(v2.add(a.O, a.d, tl), a.n, -(a.wm + Math.max(a.sm, 0.6 * u) / 2 + 0.2 * u)), m = iso ? isoMatrix() : null, det = m ? m[0] * m[3] - m[1] * m[2] : 1;
+        const inv = m ? ` matrix(${rd(m[3] / det)},${rd(-m[2] / det)},${rd(-m[1] / det)},${rd(m[0] / det)},0,0)` : '', q = lift([p], curb)[0], k = 0.42 * u;
+        raised += `<g transform="translate(${f1(q[0])},${f1(q[1])})${inv}" pointer-events="none"><rect x="${rd(-k)}" y="${rd(-2.6 * k)}" width="${rd(2 * k)}" height="${rd(5.2 * k)}" rx="${rd(0.4 * k)}" fill="#222"/>${['#e5484d', '#f5a524', '#30a46c'].map((c2, z) => `<circle cy="${rd((z - 1) * 1.65 * k)}" r="${rd(0.62 * k)}" fill="${c2}"/>`).join('')}</g>`;
+      }
+    });
+  }
+  return `<g>${low}${carr}${marks}${raised}</g>`;
+}
+function junctionCorners(J) { const g = junctionGeom(J); return g.poly.length ? g.poly : [[J.x - 20, J.y - 20], [J.x + 20, J.y + 20]]; }
+function junctionSel(J) {
+  const g = junctionGeom(J), L = objLift(J), P = (g.poly.length ? g.poly : [[J.x, J.y]]).map(p => W2S(p[0], p[1], L)), c = W2S(J.x, J.y, L);
+  return `<path d="M${P.map(p => f1(p[0]) + ',' + f1(p[1])).join('L')}Z" fill="none" stroke="${ACC}" stroke-width="1.5" stroke-dasharray="5 4" pointer-events="none"/><circle cx="${f1(c[0])}" cy="${f1(c[1])}" r="4" fill="${ACC}" pointer-events="none"/>`;
+}
+
+/* ---------- Création et rattachement ---------- */
+function newJunction(p, layer, at) {
+  const J = addObject({ kind: 'junction', x: f1(p[0]), y: f1(p[1]), ...deep(S.junc || {}) }, layer, at);
+  return J;
+}
+/* Coupe une route au point le plus proche de w ; renvoie les extrémités qui touchent ce point */
+function roadSplitAt(o, w) {
+  const nodes = ensureNodes(o).nodes, n = nodes.length, closed = !!o.closed, zf = hasPathZ(o) ? pathZFn(o) : null;
+  const q = nearestOnNodes(nodes, closed, w, p => p); if (q.i < 0) return null;
+  const a = nodes[q.i], b = nodes[(q.i + 1) % n];
+  let k;
+  if (q.t < 0.02 || cubicLen(a, b) * q.t < 0.5 * ppu()) k = q.i;
+  else if (q.t > 0.98 || cubicLen(a, b) * (1 - q.t) < 0.5 * ppu()) k = (q.i + 1) % n;
+  else { const W = wallLine(o), z = zf ? zf(W.segStart[q.i] + W.segLen[q.i] * q.t) : null; k = splitNodes(nodes, q.i, q.t); if (z != null) nodes[k].z = +z.toFixed(2); }
+  const P = [nodes[k].x, nodes[k].y];
+  if (closed) { // une boucle devient une route ouverte qui part et revient au carrefour
+    const last = deep(nodes[k]); delete last.op;
+    o.nodes = [...nodes.slice(k), ...nodes.slice(0, k), last]; o.closed = false;
+    return { P, ends: [[o, 'S'], [o, 'E']] };
+  }
+  if (k === 0) return { P, ends: [[o, 'S']] };
+  if (k === nodes.length - 1) return { P, ends: [[o, 'E']] };
+  const n1 = nodes.slice(0, k + 1).map(deep), n2 = nodes.slice(k).map(deep); delete n1[n1.length - 1].op;
+  const props = deep(o); for (const key of ['id', 'nodes', 'pts', 'name', 'grp', 'jS']) delete props[key];
+  const L = layerById(o.layer), o2 = addObject({ ...props, nodes: n2 }, o.layer, L.items.indexOf(o.id) + 1);
+  if (o.name) o2.name = o.name + ' (suite)';
+  o.nodes = n1; delete o.jE;
+  return { P, ends: [[o, 'E'], [o2, 'S']] };
+}
+function attachEnd(o, end, J, snapTo = true) {
+  o['j' + end] = J.id;
+  if (snapTo) {
+    const nodes = ensureNodes(o).nodes, nd = end === 'S' ? nodes[0] : nodes[nodes.length - 1], dx = J.x - nd.x, dy = J.y - nd.y;
+    for (const k of ['x', 'ix', 'ox']) nd[k] = f1(nd[k] + dx); for (const k of ['y', 'iy', 'oy']) nd[k] = f1(nd[k] + dy);
+  }
+  if (J.elev || hasPathZ(o)) { const nodes = ensureNodes(o).nodes; (end === 'S' ? nodes[0] : nodes[nodes.length - 1]).z = J.elev || 0; }
+  markObj(o);
+}
+function junctionsIn(layer) { return (layerById(layer)?.items || []).map(obj).filter(x => x && x.kind === 'junction'); }
+function roadHalf(o) { const P = roadProfile(o); return Math.max(P.R, -P.L) * ppu(); }
+/* Rattache les extrémités libres d'une route : sur un carrefour proche, ou sur une route (carrefour en T) */
+function roadAutoAttach(o, ends = ['S', 'E']) {
+  if (!o || o.kind !== 'road' || o.closed) return 0;
+  let made = 0; const u = ppu();
+  for (const end of ends) {
+    if (o['j' + end] && junctionOf(o, end)) continue;
+    const p = roadEndPt(o, end);
+    const J = junctionsIn(o.layer).find(J => dist([J.x, J.y], p) < (isRound(J) ? (+jr(J, 'ro') + 2) * u : Math.max(3 * u, ...junctionArms(J).map(a => Math.max(a.wp, a.wm) + u))));
+    if (J) { attachEnd(o, end, J); made++; continue; }
+    let best = null;
+    for (const id of layerById(o.layer)?.items || []) {
+      const r = obj(id); if (!r || r.kind !== 'road' || r.id === o.id || !canEdit(r)) continue;
+      const q = nearestOnNodes(shapeNodes(r), !!r.closed, p, x => x); if (q.i < 0) continue;
+      if (q.d < roadHalf(r) + u && (!best || q.d < best.d)) best = { r, d: q.d };
+    }
+    if (!best) continue;
+    const sp = roadSplitAt(best.r, p); if (!sp) continue;
+    const L = layerById(o.layer), J2 = newJunction(sp.P, o.layer, Math.min(L.items.indexOf(o.id), L.items.indexOf(best.r.id)) + 1);
+    for (const [r, e] of sp.ends) attachEnd(r, e, J2);
+    attachEnd(o, end, J2); made++;
+  }
+  return made;
+}
+/* Intersections des axes de deux routes (hors carrefours existants) */
+function axisCross(a, b) {
+  const A = wallLine(a).pts, B = wallLine(b).pts, out = [];
+  for (let i = 0; i + 1 < A.length; i++) for (let j = 0; j + 1 < B.length; j++) {
+    const p = A[i], r = v2.sub(A[i + 1], p), q = B[j], s = v2.sub(B[j + 1], q), den = r[0] * s[1] - r[1] * s[0]; if (Math.abs(den) < 1e-9) continue;
+    const t = ((q[0] - p[0]) * s[1] - (q[1] - p[1]) * s[0]) / den, w = ((q[0] - p[0]) * r[1] - (q[1] - p[1]) * r[0]) / den;
+    if (t >= 0 && t < 1 && w >= 0 && w < 1) { const X = [p[0] + r[0] * t, p[1] + r[1] * t]; if (!out.some(q => dist(q, X) < 1)) out.push(X); }
+  }
+  const ends = [A[0], A[A.length - 1], B[0], B[B.length - 1]];
+  return out.filter(X => !ends.some(e => dist(e, X) < 1)); // un bout sur l'autre route : c'est un T, pas un croisement
+}
+/* Commande « Créer un carrefour » sur les routes sélectionnées */
+function junctionFromSelection(objs = selObjs()) {
+  let roads = objs.filter(o => o.kind === 'road' && canEdit(o)); if (!roads.length) { toast('Sélectionne au moins deux routes'); return; }
+  const u = ppu(), made = []; let guard = 0;
+  // 1. croisements (X)
+  for (let found = true; found && guard++ < 30;) {
+    found = false;
+    for (let i = 0; i < roads.length && !found; i++) for (let j = i + 1; j < roads.length && !found; j++) {
+      const P = axisCross(roads[i], roads[j]).find(p => !junctionsIn(roads[i].layer).some(J => dist([J.x, J.y], p) < 2 * u)); if (!P) continue;
+      const a = roadSplitAt(roads[i], P), b = a && roadSplitAt(roads[j], P); if (!a || !b) continue;
+      const L = layerById(roads[i].layer), J = newJunction(P, roads[i].layer, L.items.length);
+      for (const [r, e] of [...a.ends, ...b.ends]) { attachEnd(r, e, J); if (!roads.includes(r)) roads.push(r); }
+      made.push(J); found = true;
+    }
+  }
+  // 2. bouts posés sur une autre route ou un carrefour (T)
+  if (!made.length) for (const r of [...roads]) { const k = roadAutoAttach(r); if (k) made.push(r); }
+  // 3. bouts proches les uns des autres (Y, raccord de chaussées séparées)
+  if (!made.length && roads.length >= 2) {
+    const ends = roads.flatMap(r => r.closed ? [] : ['S', 'E'].filter(e => !junctionOf(r, e)).map(e => ({ r, e, p: roadEndPt(r, e) })));
+    let best = null;
+    for (let i = 0; i < ends.length; i++) for (let j = i + 1; j < ends.length; j++) if (ends[i].r !== ends[j].r) { const d = dist(ends[i].p, ends[j].p); if (d < J_CAPTURE * u && (!best || d < best.d)) best = { d, i, j }; }
+    if (best) {
+      const c0 = [(ends[best.i].p[0] + ends[best.j].p[0]) / 2, (ends[best.i].p[1] + ends[best.j].p[1]) / 2];
+      const group = ends.filter(x => dist(x.p, c0) < Math.max(best.d, 6 * u));
+      const cen = [group.reduce((a, x) => a + x.p[0], 0) / group.length, group.reduce((a, x) => a + x.p[1], 0) / group.length];
+      const J = newJunction(cen, group[0].r.layer);
+      // deux sens uniques côte à côte (ou face à face) : on garde leurs bouts à leur place
+      const sideBySide = group.length >= 2 && group.every(x => rp(x.r, 'oneWay'));
+      for (const x of group) attachEnd(x.r, x.e, J, !sideBySide);
+      made.push(J);
+    }
+  }
+  if (!made.length) { toast('Aucun croisement ni extrémité proche entre ces routes'); return; }
+  const Js = Object.values(S.doc.objects).filter(o => o.kind === 'junction' && made.includes(o));
+  S.sel = new Set(Js.length ? Js.map(J => J.id) : made.map(o => o.id)); commit();
+  toast(Js.length > 1 ? `${Js.length} carrefours créés` : 'Carrefour créé : règle les bordures, les priorités et les passages dans ses propriétés', 3200);
+}
+function detachRoad(o, end) { for (const e of end ? [end] : ['S', 'E']) delete o['j' + e]; markObj(o); }
+function deleteJunction(J) { for (const a of junctionArms(J)) detachRoad(a.o, a.end); removeObject(J.id); }
+
+/* ---------- Cohérence : déplacements, suppressions ---------- */
+/* Le carrefour déplacé entraîne les bouts de ses routes (sauf celles déplacées avec lui) */
+function junctionFollow(ids, moved = new Set(ids)) {
+  for (const id of ids) {
+    const J = obj(id); if (!J || J.kind !== 'junction') continue;
+    const prev = J._last || [J.x, J.y], dx = J.x - prev[0], dy = J.y - prev[1]; J._last = [J.x, J.y];
+    if (!dx && !dy) continue;
+    for (const a of junctionArms(J)) {
+      if (moved.has(a.o.id)) continue;
+      const nodes = ensureNodes(a.o).nodes, nd = a.end === 'S' ? nodes[0] : nodes[nodes.length - 1];
+      for (const k of ['x', 'ix', 'ox']) nd[k] = f1(nd[k] + dx); for (const k of ['y', 'iy', 'oy']) nd[k] = f1(nd[k] + dy);
+      markObj(a.o);
+    }
+  }
+}
+function junctionMoveStart(ids) { for (const id of ids) { const J = obj(id); if (J?.kind === 'junction') J._last = [J.x, J.y]; } }
+/* Routes déplacées seules : elles quittent leur carrefour */
+function junctionMoveEnd(ids) {
+  const set = new Set(ids);
+  for (const id of ids) { const o = obj(id); if (o?.kind !== 'road') continue; for (const e of ['S', 'E']) { const J = junctionOf(o, e); if (J && !set.has(J.id)) delete o['j' + e]; } }
+  for (const id of ids) { const J = obj(id); if (J) delete J._last; }
+}
+/* Bout de route déplacé à l'outil A : rattachement ou détachement */
+function roadEndDropped(o, keys) {
+  if (o?.kind !== 'road' || o.closed) return;
+  const n = (o.nodes || o.pts || []).length, idx = [...keys].map(k => nsplit(k)[1]);
+  for (const [end, i] of [['S', 0], ['E', n - 1]]) {
+    if (!idx.includes(i)) continue;
+    const J = junctionOf(o, end), p = roadEndPt(o, end);
+    if (J && dist([J.x, J.y], p) < 3 * ppu()) { attachEnd(o, end, J); continue; }
+    delete o['j' + end]; roadAutoAttach(o, [end]);
+  }
+}
+/* Avant chaque enregistrement : liens vers des carrefours disparus, carrefours sans route */
+function validateJunctions() {
+  const objs = Object.values(S.doc.objects); if (!objs.some(o => o.kind === 'junction' || o.jS || o.jE)) return;
+  const u = ppu(), used = new Set();
+  for (const o of objs) {
+    if (o.kind !== 'road') { if (o.jS && o.kind !== 'wall') delete o.jS; if (o.jE && o.kind !== 'wall') delete o.jE; continue; }
+    for (const e of ['S', 'E']) {
+      if (!o['j' + e]) continue;
+      const J = junctionOf(o, e);
+      if (!J || o.closed || J.layer !== o.layer || dist([J.x, J.y], roadEndPt(o, e)) > J_CAPTURE * u) { delete o['j' + e]; markObj(o); } else used.add(J.id);
+    }
+  }
+  for (const o of objs) if (o.kind === 'junction' && !used.has(o.id) && !isRound(o)) removeObject(o.id); // un rond-point peut exister seul
+}
+
+/* ---------- Panneau Propriétés ---------- */
+function junctionPropsHTML(J) {
+  const U = esc(S.doc.grid.unitName), g = junctionGeom(J), rule = jp(J, 'rule');
+  const pr = prioSet(J), showPrio = rule === 'yield' || rule === 'stop';
+  const names = g.arms.map((a, k) => `<div class="outrow"><span>${a.P.one ? (a.sgn < 0 ? '→' : '←') : '⇄'} ${esc(a.o.name || 'Branche ' + (k + 1))}</span><span class="grow"></span><span class="muted">${a.P.one ? 'sens unique' : `2 × ${a.P.lanes}`}</span>${showPrio ? `<button data-jprio="${k}" class="${pr.has(a.o.id) ? 'primary' : ''}" title="Branche prioritaire (sans ligne d’arrêt) ; la branche dans le prolongement suit">★</button>` : ''}<button data-jsel="${a.o.id}" title="Sélectionner cette route">↗</button><button data-jdet="${a.o.id}:${a.end}" title="Détacher cette route du carrefour">✕</button></div>`).join('');
+  let h = sec('junc', `Carrefour (${g.arms.length} branche${g.arms.length > 1 ? 's' : ''})`, RULE_OPTS[rule].split(' (')[0].toLowerCase(),
+    row('Forme', selIn('shape', 'cross', { cross: 'Carrefour', round: 'Rond-point' }).replace('<select', '<select data-rebuild'))
+    + (names || '<p class="muted">Aucune route rattachée.</p>')
+    + row('Rayon des bordures', numIn('curbR', jp(J, 'curbR'), 'min="0.5" step="0.5"') + `<span class="u">${U}</span>`)
+    + row('Régime', selIn('rule', rule, RULE_OPTS).replace('<select', '<select data-rebuild'))
+    + (showPrio ? '<p class="muted">★ : branche prioritaire, sans ligne d’arrêt (la branche dans son prolongement suit).</p>' : '')
+    + row('Passages piétons', chkIn('cross', !!jp(J, 'cross'), 'data-rebuild') + (jp(J, 'cross') ? numIn('crossW', jp(J, 'crossW'), 'min="1" step="0.5"') + `<span class="u">${U} de large, sur chaque branche</span>` : '<span class="u">sur chaque branche</span>'))
+    + row('Hauteur au sol', numIn('elev', J.elev, 'step="0.5" placeholder="0"') + `<span class="u">${U} · les bouts des routes suivent</span>`), true);
+  h += `<p class="muted" style="padding:4px 12px">Couleurs et bordures : celles de la première route. Déplace le carrefour pour entraîner les bouts des routes.</p>`;
+  return h;
+}
+function junctionTools(J) { const w = isRound(J) ? 'le rond-point' : 'le carrefour'; return `<div class="btnrow"><button id="jSelRoads">Sélectionner les routes</button><button id="jDelete" class="danger" title="Supprime ${w} ; les routes restent, détachées">Supprimer ${w}</button></div>`; }
+function bindJunctionProps(b, J) {
+  $('#jSelRoads', b)?.addEventListener('click', () => { S.sel = new Set(junctionArms(J).map(a => a.o.id)); afterSelect(); });
+  $('#jDelete', b)?.addEventListener('click', () => { deleteJunction(J); S.sel.clear(); commit(); });
+  $$('[data-jprio]', b).forEach(x => x.onclick = () => {
+    const arms = junctionArms(J), a = arms[+x.dataset.jprio]; if (!a) return;
+    const pr = prioSet(J), on = !pr.has(a.o.id), group = arms.filter(c => c === a || v2.dot(c.d, a.d) < -0.85);
+    for (const c of group) on ? pr.add(c.o.id) : pr.delete(c.o.id);
+    J.prio = [...pr]; markObj(J); commit();
+  });
+  $$('[data-jsel]', b).forEach(x => x.onclick = () => { S.sel = new Set([x.dataset.jsel]); afterSelect(); });
+  $$('[data-jdet]', b).forEach(x => x.onclick = () => { const [id, e] = x.dataset.jdet.split(':'); const o = obj(id); if (o) { detachRoad(o, e); commit(); } });
+  $('[data-k=shape]', b)?.addEventListener('change', e => { if (e.target.value === 'round') toRoundabout(J); else toCrossing(J); commit(); });
+  $('[data-k=elev]', b)?.addEventListener('change', () => { for (const a of junctionArms(J)) attachEnd(a.o, a.end, J, false); commit({ keepPanel: true }); });
+}
+function roadJunctionInfo(o) {
+  const Js = ['S', 'E'].map(e => junctionOf(o, e));
+  if (!Js[0] && !Js[1]) return '';
+  return `<div class="kv"><span>Carrefours</span><b>${Js[0] ? 'départ' : ''}${Js[0] && Js[1] ? ' et ' : ''}${Js[1] ? 'arrivée' : ''}</b></div><div class="btnrow"><button id="roadDetach" title="La route n’est plus rattachée à ses carrefours">Détacher des carrefours</button></div>`;
+}
+
+/* ===== Ronds-points (routes v3) =====
+   Un rond-point est un carrefour (kind 'junction') de forme « round » : un anneau autour d'un îlot central.
+   Les routes s'y rattachent comme à un carrefour (road.jS / road.jE) ; chaque entrée se raccorde à l'anneau par
+   des bordures arrondies, avec un îlot séparateur entre l'entrée et la sortie d'une route à double sens. */
+const ROUND_DEF = { ro: 14, ringW: 7, ringLanes: 1, island: 'grass', apron: true, apronW: 1.5, split: 'raised', splitW: 3, splitL: 10, curbR: 6, rule: 'yield', cw: false };
+const ISLAND_OPTS = { grass: 'Herbe', concrete: 'Béton', paint: 'Peint (franchissable)' };
+const SPLIT_OPTS = { raised: 'Surélevés', paint: 'Peints', none: 'Aucun' };
+const ROUND_RULES = { yield: 'Cédez-le-passage', none: 'Sans marquage', lights: 'Feux tricolores' };
+const isRound = J => J?.kind === 'junction' && J.shape === 'round';
+const jr = (J, k) => J[k] ?? ROUND_DEF[k];
+
+/* Raccord arrondi entre une bordure droite (point A0, direction e vers l'anneau, normale extérieure out) et le cercle (C, Ro) */
+function filletLineCircle(A0, e, out, C, Ro, Rf) {
+  const P0 = v2.add(A0, out, Rf), d = v2.sub(P0, C), b = v2.dot(d, e), c = v2.dot(d, d) - (Ro + Rf) * (Ro + Rf), disc = b * b - c;
+  if (disc < 0) return null;
+  const s = -b - Math.sqrt(disc), Q = v2.add(P0, e, s), TL = v2.add(Q, out, -Rf), k = Ro / (Ro + Rf), TC = [C[0] + (Q[0] - C[0]) * k, C[1] + (Q[1] - C[1]) * k];
+  return { Q, TL, TC };
+}
+const angOf = (C, p) => Math.atan2(p[1] - C[1], p[0] - C[0]);
+function circleArc(C, r, a0, a1, ccwSweep) { // de a0 vers a1 dans le sens des angles croissants (sweep > 0)
+  let sw = ccwSweep ?? (a1 - a0); while (sw <= 0) sw += 2 * Math.PI; while (sw > 2 * Math.PI) sw -= 2 * Math.PI;
+  const n = Math.max(2, Math.ceil(sw / (Math.PI / 36))), out = [];
+  for (let k = 0; k <= n; k++) { const a = a0 + sw * k / n; out.push([C[0] + Math.cos(a) * r, C[1] + Math.sin(a) * r]); }
+  return out;
+}
+function computeRoundabout(J, arms) {
+  const u = ppu(), C = [J.x, J.y], { add, sub, dot } = v2, n = arms.length;
+  const Ro = Math.max(4, +jr(J, 'ro') || 14) * u, rw = clamp(+jr(J, 'ringW') || 7, 2.5, Ro / u - 1) * u, Ri = Ro - rw;
+  const Rf = Math.max(1, +jr(J, 'curbR') || 8) * u, ws0 = jr(J, 'split') !== 'none' ? Math.max(0.5, +jr(J, 'splitW') || 3) * u : 0, Ls = Math.max(3, +jr(J, 'splitL') || 10) * u;
+  const cross = !!jp(J, 'cross'), cw = (+jp(J, 'crossW') || 4) * u;
+  // 1. chaque bras : sortie de l'anneau (t0), îlot séparateur, bordures (droites puis raccords)
+  for (const a of arms) {
+    const oc = sub(a.O, C), bb = dot(oc, a.d), cc = dot(oc, oc) - Ro * Ro, disc = bb * bb - cc;
+    a.t0 = Math.max(0, disc >= 0 ? -bb + Math.sqrt(disc) : 0);
+    a.ws = !a.P.one && ws0 ? Math.max(ws0, a.P.med * u) : 0; // au moins la largeur du terre-plein de la route
+    a.tE = a.t0 + (a.ws ? Ls + 2 * u : 4 * u); // fin de l'évasement
+    a.side = {};
+    for (const s of [1, -1]) {
+      const w = s > 0 ? a.wp : a.wm, A0 = add(add(a.O, a.d, a.tE), a.n, s * w), A1 = add(add(a.O, a.d, a.t0), a.n, s * (w + a.ws / 2));
+      let e = sub(A1, A0); const l = Math.hypot(e[0], e[1]) || 1; e = [e[0] / l, e[1] / l];
+      let out = [-e[1], e[0]]; if (dot(out, a.n) * s < 0) out = [-out[0], -out[1]];
+      const f = filletLineCircle(A0, e, out, C, Ro, Rf);
+      a.side[s] = { w, A0, e, out, f, tTL: f ? dot(sub(f.TL, a.O), a.d) : a.t0 };
+    }
+    a.c0 = a.t0 + 3 * u; // passage piéton à ~3 m de l'anneau
+    a.E = Math.max(a.tE, a.side[1].tTL + 0.5 * u, a.side[-1].tTL + 0.5 * u, cross ? a.c0 + cw + 1 * u : 0);
+    a.E = Math.min(a.E, Math.max(a.t0 + 0.5 * u, a.len));
+  }
+  // 2. contour de la chaussée : bras, raccords, anneau
+  const edgePts = (a, s, fromEnd) => { // bordure du côté s, du bout de l'évasement (E) vers le raccord
+    const S = a.side[s], P = [add(add(a.O, a.d, a.E), a.n, s * S.w)];
+    if (a.E > a.tE + 0.1) P.push(S.A0);
+    if (S.f) P.push(S.f.TL);
+    return fromEnd ? P : P.reverse();
+  };
+  const poly = [], walks = [], gaps = [];
+  if (!n) poly.push(...circleArc(C, Ro, 0, 2 * Math.PI, 2 * Math.PI).slice(0, -1));
+  for (let i = 0; i < n; i++) {
+    const a = arms[i], b = arms[(i + 1) % n], Sa = a.side[1], Sb = b.side[-1];
+    const inner = []; // de la fin du bras i (côté +) à la fin du bras j (côté −)
+    poly.push(add(add(a.O, a.d, a.E), a.n, -a.wm));
+    const segA = edgePts(a, 1, true), segB = edgePts(b, -1, false);
+    inner.push(...segA.map(p => ({ p, k: 'line', out: Sa.out })));
+    if (Sa.f) inner.push(...arcPts(Sa.f.Q, Sa.f.TL, Sa.f.TC, Rf, Rf).slice(1).map(p => ({ p, k: 'fil', Q: Sa.f.Q })));
+    const aa = Sa.f ? angOf(C, Sa.f.TC) : angOf(C, segA[segA.length - 1]), ab = Sb.f ? angOf(C, Sb.f.TC) : angOf(C, segB[0]);
+    let sw = ab - aa; while (sw <= 0) sw += 2 * Math.PI; if (n === 1) { while (sw < Math.PI) sw += 2 * Math.PI; }
+    const okArc = sw < 2 * Math.PI - 0.05 || n === 1;
+    if (okArc) { const arc = circleArc(C, Ro, aa, ab, sw); inner.push(...arc.slice(1, -1).map(p => ({ p, k: 'ring' }))); gaps.push({ a0: aa, sw }); }
+    if (Sb.f) inner.push(...arcPts(Sb.f.Q, Sb.f.TC, Sb.f.TL, Rf, Rf).slice(0, -1).map(p => ({ p, k: 'fil', Q: Sb.f.Q })));
+    inner.push(...segB.map(p => ({ p, k: 'line', out: Sb.out })));
+    poly.push(...inner.map(x => x.p));
+    // trottoir le long de l'anneau entre les deux bras
+    const wc = Math.max(a.sp, b.sm);
+    if (wc > 0) {
+      const outer = inner.map(x => x.k === 'line' ? add(x.p, x.out, wc) : x.k === 'fil' ? (() => { const r = dist(x.p, x.Q) || 1, k = Math.max(0.3 * u, r - wc) / r; return [x.Q[0] + (x.p[0] - x.Q[0]) * k, x.Q[1] + (x.p[1] - x.Q[1]) * k]; })() : (() => { const k = (Ro + wc) / Ro; return [C[0] + (x.p[0] - C[0]) * k, C[1] + (x.p[1] - C[1]) * k]; })());
+      walks.push({ pts: [...inner.map(x => x.p), ...outer.reverse()] });
+    }
+  }
+  if (!n) { gaps.push({ a0: -Math.PI / 2, sw: 2 * Math.PI }); const ww = 2 * u; walks.push({ ring: true, r0: Ro, r1: Ro + ww }); }
+  // 3. îlots séparateurs (routes à double sens)
+  const splits = arms.filter(a => a.ws && a.E - a.t0 > 4 * u).map(a => {
+    const L = Math.min(Ls, a.E - a.t0 - 0.5 * u); // l'îlot ne dépasse pas le bout de la route
+    const b0 = a.t0 + 0.8 * u, hw = a.ws / 2 - 0.25 * u, base = [add(add(a.O, a.d, b0), a.n, -hw), add(add(a.O, a.d, b0), a.n, hw)];
+    const tip = add(a.O, a.d, a.t0 + L), arc = arcPts(C, base[1], base[0], dist(C, base[0]), dist(C, base[1]), 6);
+    return [...arc, add(add(a.O, a.d, a.t0 + L * 0.55), a.n, -hw * 0.45), tip, add(add(a.O, a.d, a.t0 + L * 0.55), a.n, hw * 0.45)];
+  });
+  return { round: true, arms, poly, walks, E: arms.map(a => a.E), C, Ro, Ri, rw, splits, gaps, cw };
+}
+
+/* ---------- Rendu ---------- */
+function roundaboutSVG(J, g, id, X) {
+  const u = ppu(), r0 = g.arms[0]?.o, s = r0?.style || {}, hv = S.doc.settings.heightView, iso = isIso();
+  const road = s.fill || ROAD_STYLE.fill, mark = s.mark || ROAD_STYLE.mark, walkC = s.walk || ROAD_STYLE.walk, curb = Math.max(0, +(r0 ? rp(r0, 'curbH') : 0.15) || 0);
+  const base = floorAlt(layerById(J.layer)?.floor) + (J.elev || 0), hitA = X ? '' : ' pointer-events="all"', C = g.C, { add } = v2;
+  const v1 = iso ? unproj(0, -liftOfAlt(1)) : [0, 0], lift = (P, z) => (iso && z ? P.map(p => [p[0] + v1[0] * z, p[1] + v1[1] * z]) : P);
+  const D = P => 'M' + ptsStr(P).replace(/ /g, 'L') + 'Z', circ = r => circleArc(C, r, 0, 2 * Math.PI, 2 * Math.PI).slice(0, -1);
+  const ringD = (r1, r2) => D(circ(r2)) + D(circ(r1).reverse());
+  let low = '', carr = '', marks = '', raised = '';
+  const raise = (Dpath, col, z, rule = '') => {
+    if (hv) { raised += `<path${id} d="${Dpath(z)}"${rule} fill="${heightColor(base + z)}" stroke="none"${hitA}/>`; return; }
+    if (iso && z) low += `<path d="${Dpath(0)}"${rule} fill="${shade(col, -0.38)}" stroke="none"/>`;
+    raised += `<path${id} d="${Dpath(z)}"${rule} fill="${col}" stroke="${shade(col, -0.3)}" stroke-width="${rd(0.12 * u)}" stroke-linejoin="round"${hitA}/>`;
+  };
+  carr += `<path${id} d="${D(g.poly)}" fill="${hv ? heightColor(base) : road}" stroke="${hv ? heightColor(base) : road}" stroke-width="0.8" vector-effect="non-scaling-stroke" stroke-linejoin="round"${hitA}/>`;
+  for (const w of g.walks) {
+    if (w.ring) raise(z => D(lift(circ(w.r1), z)) + D(lift(circ(w.r0).reverse(), z)), walkC, curb, ' fill-rule="evenodd"');
+    else raise(z => D(lift(w.pts, z)), walkC, curb);
+  }
+  // îlot central (et bande franchissable)
+  const isl = jr(J, 'island'), apW = jr(J, 'apron') && isl !== 'paint' ? Math.min(+jr(J, 'apronW') || 1.5, g.Ri / u - 0.5) * u : 0;
+  if (isl === 'paint') { if (!hv) marks += `<path d="${D(circ(g.Ri))}" fill="url(#${ensurePattern('hatch', mark, clamp(0.12 * u, 0.25, 20))})" stroke="${mark}" stroke-width="${rd(0.15 * u)}" pointer-events="none"/>`; }
+  else {
+    if (apW > 0) raise(z => D(lift(circ(g.Ri), z)), '#b9b2a6', curb * 0.5);
+    raise(z => D(lift(circ(g.Ri - apW), z)), isl === 'concrete' ? '#b4afa5' : MEDIAN_COL.grass, curb);
+  }
+  if (!hv) {
+    // séparation des voies de l'anneau
+    const nl = Math.max(1, Math.round(+jr(J, 'ringLanes') || 1));
+    for (let k = 1; k < nl; k++) marks += `<path d="${D(circ(g.Ri + g.rw * k / nl))}" fill="none" stroke="${mark}" stroke-width="${rd(0.15 * u)}" stroke-dasharray="${rd(3 * u)} ${rd(4 * u)}" pointer-events="none"/>`;
+    // flèches du sens de rotation (sens inverse des aiguilles d'une montre sur la carte, ou horaire pour la conduite à gauche)
+    const rm = g.Ri + g.rw / 2, cwDir = !!jr(J, 'cw');
+    for (const gp of g.gaps) {
+      if (gp.sw * rm < 9 * u) continue;
+      const cnt = gp.sw >= 2 * Math.PI - 0.01 ? 3 : 1;
+      for (let k = 0; k < cnt; k++) {
+        const al = gp.a0 + gp.sw * (cnt === 1 ? 0.5 : k / cnt), p = [C[0] + Math.cos(al) * rm, C[1] + Math.sin(al) * rm];
+        const t = cwDir ? [-Math.sin(al), Math.cos(al)] : [Math.sin(al), -Math.cos(al)], nn = [Math.cos(al), Math.sin(al)];
+        const pt = (a, c) => [p[0] + t[0] * a * u + nn[0] * c * u, p[1] + t[1] * a * u + nn[1] * c * u];
+        marks += `<polygon points="${ptsStr([pt(-2, -0.15), pt(0.8, -0.15), pt(0.8, -0.55), pt(2, 0), pt(0.8, 0.55), pt(0.8, 0.15), pt(-2, 0.15)])}" fill="${mark}" pointer-events="none"/>`;
+      }
+    }
+    const rule = jr(J, 'rule'), cross = !!jp(J, 'cross');
+    if (jr(J, 'split') === 'paint') for (const sp of g.splits) marks += `<path d="${D(sp)}" fill="url(#${ensurePattern('hatch', mark, clamp(0.1 * u, 0.25, 20))})" stroke="${mark}" stroke-width="${rd(0.15 * u)}" pointer-events="none"/>`;
+    g.arms.forEach(a => {
+      const at = (t, l) => add(add(a.O, a.d, t), a.n, l);
+      // passages piétons
+      if (cross) {
+        const t0 = a.c0, t1 = a.c0 + g.cw, wAt = t => (a.ws ? a.ws / 2 * clamp((a.tE - 2 * u - t) / (a.tE - 2 * u - a.t0), 0, 1) : 0);
+        const lo = -(a.wm + wAt(t1)), hi = a.wp + wAt(t1);
+        for (let l = lo + 0.3 * u; l + 0.5 * u <= hi - 0.29 * u; l += u) marks += `<polygon points="${ptsStr([at(t0, l), at(t1, l), at(t1, l + 0.5 * u), at(t0, l + 0.5 * u)])}" fill="${mark}" pointer-events="none"/>`;
+      }
+      // ligne de cédez-le-passage en arc, au bord de l'anneau, sur les voies qui entrent
+      if (rule === 'none') return;
+      let lo, hi; if (a.P.one) { if (a.sgn > 0) return; lo = -a.wm; hi = a.wp; } else { lo = -(a.wm + a.ws / 2); hi = -a.ws / 2; }
+      const rr = g.Ro + 0.35 * u, hit = l => { const P0 = add(a.O, a.n, l), oc = v2.sub(P0, C), bb = v2.dot(oc, a.d), cc = v2.dot(oc, oc) - rr * rr, ds = bb * bb - cc; return ds >= 0 ? add(P0, a.d, -bb + Math.sqrt(ds)) : null; };
+      const p1 = hit(lo + 0.15 * u), p2 = hit(hi - 0.15 * u); if (!p1 || !p2) return;
+      const arc = arcPts(C, p1, p2, rr, rr), sw = rule === 'yield' ? 0.5 * u : 0.2 * u;
+      marks += `<path d="M${ptsStr(arc).replace(/ /g, 'L')}" fill="none" stroke="${mark}" stroke-width="${rd(sw)}"${rule === 'yield' ? ` stroke-dasharray="${rd(0.6 * u)} ${rd(0.4 * u)}"` : ''} pointer-events="none"/>`;
+      if (rule === 'lights') {
+        const p = at(a.t0 + 1.2 * u, -(a.wm + a.ws / 2 + Math.max(a.sm, 0.6 * u) / 2 + 0.2 * u)), m = iso ? isoMatrix() : null, det = m ? m[0] * m[3] - m[1] * m[2] : 1;
+        const inv = m ? ` matrix(${rd(m[3] / det)},${rd(-m[2] / det)},${rd(-m[1] / det)},${rd(m[0] / det)},0,0)` : '', q = lift([p], curb)[0], k = 0.42 * u;
+        raised += `<g transform="translate(${f1(q[0])},${f1(q[1])})${inv}" pointer-events="none"><rect x="${rd(-k)}" y="${rd(-2.6 * k)}" width="${rd(2 * k)}" height="${rd(5.2 * k)}" rx="${rd(0.4 * k)}" fill="#222"/>${['#e5484d', '#f5a524', '#30a46c'].map((c2, z) => `<circle cy="${rd((z - 1) * 1.65 * k)}" r="${rd(0.62 * k)}" fill="${c2}"/>`).join('')}</g>`;
+      }
+    });
+  }
+  // îlots séparateurs (après les passages piétons : l'îlot sert de refuge)
+  if (jr(J, 'split') === 'raised') for (const sp of g.splits) raise(z => D(lift(sp, z)), '#b4afa5', curb);
+  return `<g>${low}${carr}${marks}${raised}</g>`;
+}
+
+/* ---------- Outil Rond-point (G) ---------- */
+function downRoundabout(e, sp, hi, o) {
+  if (S.mode !== 'edit') return;
+  const L = targetLayerFor('draw'), w = snap(S2W(sp[0], sp[1], layerLift(L)));
+  if (o?.kind === 'junction') { if (!isRound(o)) { toRoundabout(o); S.sel = new Set([o.id]); commit(); toast('Carrefour transformé en rond-point'); } else { S.sel = new Set([o.id]); afterSelect(); } return; }
+  // sur une route : la route est coupée et ses deux morceaux rattachés au rond-point
+  let road = o?.kind === 'road' ? o : null;
+  if (!road) {
+    let best = null;
+    for (const id of L.items) { const r = obj(id); if (r?.kind !== 'road' || !canEdit(r)) continue; const q = nearestOnNodes(shapeNodes(r), !!r.closed, w, x => x); if (q.i >= 0 && q.d < roadHalf(r) && (!best || q.d < best.d)) best = { r, d: q.d }; }
+    road = best?.r || null;
+  }
+  if (road) {
+    const s2 = roadSplitAt(road, w); if (!s2) return;
+    const LL = layerById(road.layer), J = newJunction(s2.P, road.layer, LL.items.length); toRoundabout(J);
+    for (const [r, en] of s2.ends) attachEnd(r, en, J);
+    S.sel = new Set([J.id]); commit(); toast('Rond-point posé sur la route : règle son rayon, son îlot et ses entrées dans les propriétés', 3200); return;
+  }
+  const J = newJunction(w, L.id); toRoundabout(J); S.sel = new Set([J.id]); commit();
+  toast('Rond-point posé : trace des routes qui s’y terminent pour les y rattacher', 3000);
+}
+function toRoundabout(J) {
+  J.shape = 'round';
+  const arms = junctionArms(J), u = ppu();
+  if (J.ro == null) { const wmax = Math.max(3.5, ...arms.map(a => Math.max(a.wp, a.wm) / u)); J.ro = Math.max(ROUND_DEF.ro, Math.round(wmax * 2 + 6)); }
+  if (J.rule == null || J.rule === 'stop') J.rule = 'yield';
+  delete J.curbR; markObj(J); for (const a of arms) markObj(a.o);
+}
+function toCrossing(J) { J.shape = 'cross'; markObj(J); for (const a of junctionArms(J)) markObj(a.o); }
+
+/* ---------- Panneau Propriétés ---------- */
+function roundPropsHTML(J) {
+  const U = esc(S.doc.grid.unitName), g = junctionGeom(J), isl = jr(J, 'island'), spl = jr(J, 'split');
+  const names = g.arms.map((a, k) => `<div class="outrow"><span>${a.P.one ? (a.sgn < 0 ? '→' : '←') : '⇄'} ${esc(a.o.name || 'Branche ' + (k + 1))}</span><span class="grow"></span><span class="muted">${a.P.one ? 'sens unique' : `2 × ${a.P.lanes}`}</span><button data-jsel="${a.o.id}" title="Sélectionner cette route">↗</button><button data-jdet="${a.o.id}:${a.end}" title="Détacher cette route du rond-point">✕</button></div>`).join('');
+  const body = row('Forme', selIn('shape', 'round', { cross: 'Carrefour', round: 'Rond-point' }).replace('<select', '<select data-rebuild'))
+    + (names || '<p class="muted">Aucune route : trace des routes qui se terminent dans le rond-point.</p>')
+    + row('Rayon extérieur', numIn('ro', jr(J, 'ro'), 'min="4" step="0.5"') + `<span class="u">${U} · ⌀ ${rd(2 * jr(J, 'ro'))} ${U}</span>`)
+    + row('Largeur de l’anneau', numIn('ringW', jr(J, 'ringW'), 'min="2.5" step="0.5"') + `<span class="u">${U}</span>`)
+    + row('Voies sur l’anneau', numIn('ringLanes', jr(J, 'ringLanes'), 'min="1" max="4" step="1"'))
+    + row('Îlot central', selIn('island', isl, ISLAND_OPTS).replace('<select', '<select data-rebuild'))
+    + (isl !== 'paint' ? row('Bande franchissable', chkIn('apron', !!jr(J, 'apron'), 'data-rebuild') + (jr(J, 'apron') ? numIn('apronW', jr(J, 'apronW'), 'min="0.5" step="0.25"') + `<span class="u">${U}</span>` : '<span class="u">autour de l’îlot</span>')) : '')
+    + row('Entrées', selIn('rule', jr(J, 'rule'), ROUND_RULES))
+    + row('Îlots séparateurs', selIn('split', spl, SPLIT_OPTS).replace('<select', '<select data-rebuild'))
+    + (spl !== 'none' ? row('Taille des îlots', numIn('splitW', jr(J, 'splitW'), 'min="0.5" step="0.5"') + '<span class="u">×</span>' + numIn('splitL', jr(J, 'splitL'), 'min="3" step="1"') + `<span class="u">${U} (largeur × longueur)</span>`) : '')
+    + row('Rayon des entrées', numIn('curbR', jr(J, 'curbR'), 'min="1" step="0.5"') + `<span class="u">${U}</span>`)
+    + row('Passages piétons', chkIn('cross', !!jp(J, 'cross'), 'data-rebuild') + (jp(J, 'cross') ? numIn('crossW', jp(J, 'crossW'), 'min="1" step="0.5"') + `<span class="u">${U} de large, sur chaque branche</span>` : '<span class="u">sur chaque branche</span>'))
+    + row('Sens de rotation', `<label class="u">${chkIn('cw', !!jr(J, 'cw'))} horaire (conduite à gauche)</label>`)
+    + row('Hauteur au sol', numIn('elev', J.elev, 'step="0.5" placeholder="0"') + `<span class="u">${U} · les bouts des routes suivent</span>`);
+  return sec('junc', `Rond-point (${g.arms.length} branche${g.arms.length > 1 ? 's' : ''})`, `⌀ ${rd(2 * jr(J, 'ro'))} ${esc(S.doc.grid.unitName)}`, body, true)
+    + `<p class="muted" style="padding:4px 12px">Trace une route qui se termine dans le rond-point pour l’y rattacher. Déplace le rond-point : les routes suivent.</p>`;
+}
+
 /* ===== Notes de version (bouton « Nouveautés » à côté de l'aide) =====
    Ajouter chaque nouvelle version EN TÊTE de la liste. Texte : **gras** autorisé. */
 const CHANGELOG = [
+  {
+    v: '4.6', date: '2 décembre 2026', title: 'Ronds-points',
+    sections: [
+      { h: '✨ Nouveautés', groups: [
+        { t: 'Outil Rond-point (G)', items: [
+          '**Clic sur une route** : un rond-point se pose dessus et la route est coupée en deux branches. **Clic sur un carrefour** : il devient un rond-point. **Clic dans le vide** : un rond-point seul, prêt à recevoir des routes.',
+          'Trace une route qui se termine dans le rond-point (ou glisse son bout dessus) : elle s’y rattache. Un carrefour peut aussi devenir rond-point (et inversement) dans ses propriétés, par la barre d’actions ou Ctrl+K.',
+        ] },
+        { t: 'Ce que dessine le rond-point', items: [
+          '**Anneau** (rayon et largeur réglables, 1 à 4 voies) autour d’un **îlot central** en herbe, en béton ou peint, avec une **bande franchissable** optionnelle.',
+          '**Entrées arrondies** (rayon réglable), **trottoir** qui fait le tour, **îlots séparateurs** surélevés ou peints sur les routes à double sens.',
+          'Lignes de **cédez-le-passage** en arc sur les voies qui entrent (ou feux tricolores), **flèches** du sens de rotation (sens horaire possible pour la conduite à gauche), **passages piétons** sur chaque branche.',
+          'Rendu iso avec îlots et trottoirs surélevés ; le rond-point se déplace avec les bouts de ses routes.',
+        ] },
+      ] },
+    ],
+  },
+  {
+    v: '4.5', date: '2 décembre 2026', title: 'Carrefours',
+    sections: [
+      { h: '✨ Nouveautés', groups: [
+        { t: 'Créer un carrefour', items: [
+          'Trace une route dont le bout arrive **sur une autre route** : la route traversée est coupée et un **carrefour en T** se crée tout seul. Même chose en glissant le bout d’une route (outil A) sur une route ou sur un carrefour.',
+          'Sélectionne deux routes qui **se croisent** puis **✚ Carrefour** (barre d’actions, clic droit ou Ctrl+K) : les routes sont coupées au croisement et reliées. Fonctionne aussi pour des bouts de routes proches (raccord en Y, chaussées séparées).',
+          'Chaque route reste un objet à part, rattaché au carrefour par son bout ; elle s’arrête à l’entrée du carrefour.',
+        ] },
+        { t: 'Ce que dessine le carrefour', items: [
+          'Une chaussée commune avec des **bordures arrondies** (rayon réglable) et des **trottoirs d’angle** qui prolongent ceux des routes.',
+          '**Régime** : sans marquage (priorité à droite), cédez-le-passage, stop ou feux tricolores, avec des lignes d’arrêt sur les voies qui arrivent. ★ marque une branche **prioritaire** (et celle dans son prolongement).',
+          '**Passages piétons** sur chaque branche (largeur réglable).',
+          'Les **chaussées séparées** (route dont on a séparé les deux sens) arrivent côte à côte, avec un îlot arrondi entre les deux.',
+          'Hauteur au sol : les bouts des routes suivent ; rendu iso avec trottoirs surélevés.',
+        ] },
+        { t: 'Modifier', items: [
+          'Déplace le carrefour : les bouts des routes suivent. Déplace une route seule : elle se détache.',
+          'Propriétés du carrefour : liste des branches (sélectionner, détacher), régime, passages, bouton **Supprimer le carrefour** (les routes restent). Un carrefour sans route disparaît.',
+        ] },
+      ] },
+      { h: '🐞 Corrections', groups: [
+        { t: '', items: [
+          'Les portes, fenêtres et passages piétons posés sur un tronçon droit se placent exactement là où l’on clique (ils pouvaient être légèrement décalés).',
+        ] },
+      ] },
+    ],
+  },
+  {
+    v: '4.4', date: '2 décembre 2026', title: 'Hauteurs par points',
+    sections: [
+      { h: '✨ Nouveautés', groups: [
+        { t: 'Hauteurs le long d’un tracé (routes et lignes)', items: [
+          'Avec l’outil A, sélectionne un ou plusieurs nœuds et saisis leur **hauteur** dans la barre du haut (vide ou « Auto » : le nœud suit ses voisins).',
+          'Entre deux nœuds, la hauteur varie régulièrement : une route peut monter une colline, passer sur un pont et redescendre. Les extrémités sans hauteur restent à la hauteur au sol.',
+          'En iso, la route suit ses hauteurs, avec un **tablier** (pont) ou un **remblai** jusqu’au sol. La vue hauteurs colore chaque tronçon.',
+          'Les hauteurs des nœuds s’affichent sur la carte quand l’objet est sélectionné, et se modifient aussi dans la section **Hauteurs** des propriétés.',
+        ] },
+        { t: 'Relief Terrain (points de hauteur sur une surface)', items: [
+          'Nouveau relief **Terrain** pour les formes fermées : pose des **points de hauteur** dans la forme (bouton « Ajouter un point », barre d’actions ou clic droit), glisse-les avec l’outil Sélection, Alt+clic pour en retirer un.',
+          'Les nœuds du contour peuvent aussi recevoir une hauteur (outil A) ; les autres sont à la **hauteur des bords**.',
+          'Surface **lissée** (collines qui passent exactement par tes points) ou en **facettes planes** (rampes, plateformes).',
+          'En vue de dessus : **courbes de niveau** (intervalle réglable) et **cotes** des points. En iso : relief ombré avec côtés jusqu’au sol. La vue hauteurs colore la surface.',
+        ] },
+        { t: 'Routes', items: [
+          'Types de **marquage** : ligne centrale (discontinue, discontinue longue, continue, double, mixte, aucune), séparation des voies et **lignes de rive** (continue, discontinue, pointillés serrés, aucune).',
+          '**Numéros des passages piétons** sur la carte (option par route).',
+          '**Séparer les deux sens** : une route à double sens devient deux routes à sens unique, chacune avec son propre tracé (trottoirs, passages piétons et hauteurs conservés).',
+        ] },
+      ] },
+    ],
+  },
+  {
+    v: '4.3', date: '2 décembre 2026', title: 'Routes',
+    sections: [
+      { h: '✨ Nouveautés', groups: [
+        { t: 'Outil Route (U)', items: [
+          'Trace l’**axe** d’une route comme une ligne : clic pour chaque point, Entrée ou double-clic pour terminer, clic sur le premier point pour une **boucle**.',
+          'Réglages : **voies par sens** (ou **sens unique**), **largeur d’une voie** (3,5 m par défaut), **trottoirs** (gauche, droite, les deux, aucun) et **terre-plein central** (herbe, béton ou zébras peints). La largeur totale s’affiche pendant le réglage.',
+          '**Marquage automatique** : pointillés entre les voies d’un même sens, ligne centrale (automatique, discontinue, continue ou double), lignes de rive, **flèches** dans chaque voie d’un sens unique.',
+          'En **iso**, trottoirs et terre-plein sont surélevés avec une bordure visible (hauteur réglable).',
+        ] },
+        { t: 'Passages piétons (X)', items: [
+          'Clic sur une route : un passage piéton se pose entre deux nouveaux nœuds orange, comme une porte sur un mur. Sa largeur se règle en déplaçant ces nœuds (outil A) ; Alt+clic le retire.',
+          'La liste des passages piétons est dans les propriétés de la route.',
+        ] },
+        { t: 'Modifier une route', items: [
+          '**Créer une route depuis ce tracé** : transforme une ligne, une courbe, un rectangle ou une ellipse en route (bouton des propriétés, barre d’actions ou clic droit).',
+          '**Arrondir les virages** : chaque angle devient une courbe, les lignes droites restent droites.',
+          '**Inverser le sens** : change le sens de circulation d’un sens unique ; les trottoirs restent du même côté.',
+          'Couleurs de la chaussée, du marquage et des trottoirs ; les nouvelles routes reprennent les derniers réglages. Copier / coller le style fonctionne entre routes.',
+          'Routes et passages piétons apparaissent dans la **légende**.',
+        ] },
+      ] },
+    ],
+  },
   {
     v: '4.2', date: '2 décembre 2026', title: 'Interface allégée',
     sections: [
@@ -4704,6 +6136,7 @@ function reliefSum(o) {
   const U = S.doc.grid.unitName, r = reliefOf(o), base = isNum(o.elev) && o.elev ? ` · au sol ${rd(o.elev)} ${U}` : '';
   if (o.kind === 'wall') return '';
   if (r === 'solid') return `volume ${rd(o.wallH ?? 3)} ${U}${base}`;
+  if (r === 'terrain') { const [a, b] = terrainRange(o); return `terrain ${rd(a)} → ${rd(b)} ${U}`; }
   if (r === 'ramp' || r === 'stairs') return `${r === 'stairs' ? 'escalier' : 'pente'} ${rd(o.slope.h0 ?? 0)} → ${rd(o.slope.h1 ?? 2)} ${U}`;
   return 'plat' + base;
 }
@@ -4742,7 +6175,7 @@ function objPropsHTML(o, L, ro) {
       const pts = geomPts(o), len = polyLen(o.closed ? [...pts, pts[0]] : pts);
       h += sec('look', 'Apparence', styleSum(o), styleSection(o) + row('Fermé', chkIn('closed', o.closed, 'data-rebuild')), true)
         + sec('dim', 'Dimensions', sizeSum([o]), size + `<div class="kv"><span>${o.closed ? 'Périmètre' : 'Longueur'}</span><b>${fmtLen(len)}</b></div>`, true)
-        + sec('relief', 'Relief et hauteur', reliefSum(o), heightRow(o) + solidRow(o));
+        + (o.closed || o.kind === 'free' ? sec('relief', 'Relief et hauteur', reliefSum(o), heightRow(o) + solidRow(o)) : sec('zpath', 'Hauteurs', pathZSum(o), pathHeightsBody(o)));
       tools = shapeTools(o); break;
     }
     case 'wall': {
@@ -4771,6 +6204,8 @@ function objPropsHTML(o, L, ro) {
       }
       tools = shapeTools(o); break;
     }
+    case 'road': h += roadPropsHTML(o, size); tools = roadTools(o); break;
+    case 'junction': h += isRound(o) ? roundPropsHTML(o) : junctionPropsHTML(o); tools = junctionTools(o); break;
     case 'proc':
       h += sec('motif', 'Motif', swatch(o.gen.bg) + ' ' + esc(GENS[o.gen.type]?.label || ''), row('Motif', `<select id="genType">${Object.entries(GENS).map(([k, v]) => `<option value="${k}"${k === o.gen.type ? ' selected' : ''}>${v.label}</option>`).join('')}</select>`)
         + row('Densité', rangeIn('gen.density', o.gen.density, 0.2, 3, 0.1)) + row('Échelle', rangeIn('gen.scale', o.gen.scale, 0.3, 3, 0.1))
@@ -5007,7 +6442,7 @@ function setUiMode(m) {
 /* ---------- Barre d'outils regroupée ---------- */
 const TOOL_GROUPS = [
   { id: 'sel', label: 'Sélection', tools: ['select', 'node'] }, { id: 'hand', tools: ['hand'] }, { sep: 1 },
-  { id: 'shapes', label: 'Formes', tools: ['rect', 'ellipse', 'polygon', 'proc'] }, { id: 'lines', label: 'Tracés', tools: ['polyline', 'pen', 'free'] }, { id: 'walls', label: 'Murs', tools: ['wall', 'door'] }, { sep: 1 },
+  { id: 'shapes', label: 'Formes', tools: ['rect', 'ellipse', 'polygon', 'proc'] }, { id: 'lines', label: 'Tracés', tools: ['polyline', 'pen', 'free'] }, { id: 'walls', label: 'Murs', tools: ['wall', 'door'] }, { id: 'roads', label: 'Routes', tools: ['road', 'cross', 'roundabout'] }, { sep: 1 },
   { id: 'annot', label: 'Annotations', tools: ['text', 'note', 'measure'] }, { id: 'flow', tools: ['flow'] }, { id: 'icon', tools: ['icon'] }, { sep: 1 },
   { id: 'image', tools: ['image'] },
 ];
@@ -5062,10 +6497,14 @@ function quickBarHTML() {
     if (adv && chk.ok) h += chk.walls ? `<button class="boolb" data-bool="union" title="Fusionner les murs en un seul objet (Ctrl+Alt+U)">${BOOL_ICO.union}</button>`
       : ['union', 'diff', 'inter', 'xor'].map(op => `<button class="boolb" data-bool="${op}" title="${BOOL_LABEL[op]} (Ctrl+Alt+${{ union: 'U', diff: 'S', inter: 'I', xor: 'X' }[op]})">${BOOL_ICO[op]}</button>`).join('');
     if (objs.some(o => BOOL_KINDS.has(o.kind))) h += b('walls', '▥ Murs…', 'Créer des murs depuis la sélection');
+    if (objs.filter(o => o.kind === 'road').length >= 2) h += b('junc', '✚ Carrefour', 'Créer un carrefour entre ces routes (croisement, T ou bouts proches)');
   } else if (one) {
     if (NODE_KINDS.has(one.kind)) h += b('nodes', '✎ Nœuds', 'Éditer les nœuds (A)');
     if (one.kind === 'wall') { h += b('door', '🚪 Ouverture', 'Poser une porte, une fenêtre ou un GPE (D)'); if (adv) h += b('pans', '▤ Pans', 'Découper en pans (groupe)'); }
-    else if (BOOL_KINDS.has(one.kind)) h += b('walls', '▥ Murs…', 'Créer des murs depuis ce ' + (nodesClosed(one) ? 'contour' : 'tracé'));
+    else if (one.kind === 'road') h += b('cross', '🚸 Passage', 'Poser un passage piéton (X)') + b('roadrev', '⇄ Sens', 'Inverser le sens de la route') + (rp(one, 'oneWay') ? '' : b('roadsplit', '⇉ Séparer', 'Séparer les deux sens en deux routes'));
+    if (terrainOf(one)) h += b('hpt', '▲ Point', 'Ajouter un point de hauteur');
+    if (one.kind === 'junction') h += b('jroads', '⇄ Routes', 'Sélectionner les routes du carrefour') + b('jshape', isRound(one) ? '✚ Carrefour' : '◯ Rond-point', isRound(one) ? 'Transformer en carrefour' : 'Transformer en rond-point');
+    else if (BOOL_KINDS.has(one.kind)) { h += b('walls', '▥ Murs…', 'Créer des murs depuis ce ' + (nodesClosed(one) ? 'contour' : 'tracé')); if (one.kind !== 'proc') h += b('mkroad', '🛣 Route', 'Créer une route qui suit ce ' + (nodesClosed(one) ? 'contour' : 'tracé')); }
   }
   if (grp || objs.some(o => unitGroup(o))) h += b('ungroup', '⬚', 'Dégrouper (Ctrl+Maj+G)');
   h += b('dup', '⧉', 'Dupliquer (Ctrl+D)') + b('del', '🗑', 'Supprimer (Suppr)', 'danger');
@@ -5080,6 +6519,9 @@ function runQuick(q) {
     group: groupSel, ungroup: ungroupSel, dup: duplicateSel, del: deleteSel,
     walls: () => wallsFromShapes(objs), nodes: () => { if (one) { S.sel = new Set([one.id]); S.vertexEdit = one.id; setTool('node'); } },
     door: () => setTool('door'), pans: () => one && splitWallToPans(one),
+    cross: () => setTool('cross'), roadrev: () => one && reverseRoad(one), mkroad: () => one && roadFromShape(one),
+    roadsplit: () => one && splitRoad(one), hpt: () => one && startAddHpt(one),
+    junc: () => junctionFromSelection(objs), jshape: () => { if (one) { isRound(one) ? toCrossing(one) : toRoundabout(one); commit(); } }, jroads: () => { if (one) { S.sel = new Set(junctionArms(one).map(a => a.o.id)); afterSelect(); } },
   })[q]?.();
 }
 
@@ -5123,7 +6565,15 @@ function ctxItems() {
   it.push('-');
   if (one && NODE_KINDS.has(one.kind)) add('nodes', 'Éditer les nœuds', () => { S.sel = new Set([one.id]); S.vertexEdit = one.id; setTool('node'); }, 'A');
   if (one?.kind === 'wall') { add('door', 'Percer une ouverture', () => setTool('door'), 'D'); add('pans', 'Découper en pans (groupe)', () => splitWallToPans(one), '', false, true); if (partCount(one) > 1) add('split', `Dissocier en ${partCount(one)} murs`, () => splitWall(one), '', false, true); }
+  if (one?.kind === 'road') { add('cross', 'Poser un passage piéton', () => setTool('cross'), 'X'); add('roadrev', 'Inverser le sens de la route', () => reverseRoad(one)); add('roadsm', 'Arrondir les virages', () => smoothRoad(one)); if (!rp(one, 'oneWay')) add('roadsplit', 'Séparer les deux sens', () => splitRoad(one)); }
+  if (terrainOf(one)) add('hpt', 'Ajouter un point de hauteur', () => startAddHpt(one));
+  if (objs.filter(o => o.kind === 'road').length >= 2) add('junc', 'Créer un carrefour', () => junctionFromSelection(objs));
+  if (one?.kind === 'road' && !one.closed && (!junctionOf(one, 'S') || !junctionOf(one, 'E'))) add('jattach', 'Relier ses bouts aux routes proches', () => { if (roadAutoAttach(one)) commit(); else toast('Aucune route ni carrefour au bout de cette route'); });
+  if (one?.kind === 'road' && (one.jS || one.jE)) add('jdetach', 'Détacher des carrefours', () => { detachRoad(one); commit(); });
+  if (one?.kind === 'junction') add('jshape', isRound(one) ? 'Transformer en carrefour' : 'Transformer en rond-point', () => { isRound(one) ? toCrossing(one) : toRoundabout(one); commit(); });
+  if (one?.kind === 'junction') { add('jroads', 'Sélectionner les routes du carrefour', () => { S.sel = new Set(junctionArms(one).map(a => a.o.id)); afterSelect(); }); add('jdel', 'Supprimer le carrefour (garder les routes)', () => { deleteJunction(one); S.sel.clear(); commit(); }); }
   if (objs.some(o => BOOL_KINDS.has(o.kind))) add('walls', one ? 'Créer des murs depuis ce tracé…' : 'Créer des murs depuis la sélection…', () => wallsFromShapes(objs));
+  if (one && BOOL_KINDS.has(one.kind) && one.kind !== 'proc') add('mkroad', 'Créer une route depuis ce tracé', () => roadFromShape(one));
   if (nU > 1) {
     const chk = boolCheck(objs);
     if (chk.ok) { if (chk.walls) add('bu', 'Fusionner les murs', () => booleanOp('union'), 'Ctrl+Alt+U', false, true); else for (const [op, k] of [['union', 'U'], ['diff', 'S'], ['inter', 'I'], ['xor', 'X']]) add('b' + op, BOOL_LABEL[op], () => booleanOp(op), 'Ctrl+Alt+' + k, false, true); }
@@ -5148,6 +6598,16 @@ function cmdList() {
   add('Murs', 'Créer des murs depuis la sélection', () => wallsFromShapes(sel()), '', () => sel().some(o => BOOL_KINDS.has(o.kind)), false, 'pièces cloisons couloir');
   add('Murs', 'Découper le mur en pans (groupe)', () => splitWallToPans(one()), '', () => one()?.kind === 'wall', true);
   add('Murs', 'Percer une ouverture (porte, fenêtre, GPE)', () => setTool('door'), 'D', () => ed, false, 'porte fenêtre');
+  add('Routes', 'Créer une route depuis ce tracé', () => roadFromShape(one()), '', () => one() && BOOL_KINDS.has(one().kind) && one().kind !== 'proc', false, 'rue chaussée convertir');
+  add('Routes', 'Inverser le sens de la route', () => reverseRoad(one()), '', () => one()?.kind === 'road', false, 'sens unique direction');
+  add('Routes', 'Arrondir les virages de la route', () => smoothRoad(one()), '', () => one()?.kind === 'road', false, 'courbe lisser');
+  add('Routes', 'Créer un carrefour entre les routes sélectionnées', () => junctionFromSelection(sel()), '', () => sel().filter(o => o.kind === 'road').length >= 2, false, 'croisement intersection rond-point T jonction');
+  add('Routes', 'Relier les bouts de la route aux routes proches', () => { if (roadAutoAttach(one())) commit(); else toast('Aucune route ni carrefour au bout de cette route'); }, '', () => one()?.kind === 'road' && !one().closed, false, 'carrefour jonction');
+  add('Routes', 'Transformer le carrefour en rond-point', () => { toRoundabout(one()); commit(); }, '', () => one()?.kind === 'junction' && !isRound(one()), false, 'giratoire');
+  add('Routes', 'Transformer le rond-point en carrefour', () => { toCrossing(one()); commit(); }, '', () => isRound(one()), false, 'giratoire');
+  add('Routes', 'Séparer les deux sens en deux routes', () => splitRoad(one()), '', () => one()?.kind === 'road' && !rp(one(), 'oneWay'), false, 'chaussée séparée diviser');
+  add('Relief', 'Ajouter un point de hauteur (terrain)', () => startAddHpt(one()), '', () => !!terrainOf(one()), false, 'colline altitude relief');
+  add('Relief', 'Hauteur des nœuds sélectionnés', () => $('#nzIn')?.focus(), '', () => S.tool === 'node' && !!$('#nzIn'), false, 'altitude pente nœud');
   add('Affichage', 'Vue de dessus', () => setViewMode('top')); add('Affichage', 'Vue isométrique', () => setViewMode('iso'), '', () => true, false, 'iso 3d');
   add('Affichage', 'Afficher / masquer la grille', () => { S.doc.grid.show = !S.doc.grid.show; commit({ keepPanel: true }); }, '', () => ed);
   add('Affichage', 'Guides intelligents : activer / désactiver', () => { S.guidesOn = !S.guidesOn; savePref('ac_guides', S.guidesOn ? '1' : '0'); toast(S.guidesOn ? 'Guides activés' : 'Guides désactivés'); });
@@ -5490,6 +6950,7 @@ function renderToolOptions() {
         : `${tw.length ? '<span class="muted">Mur</span>' : ''}<label>Couleur ${colorIn('fill', src.fill)}</label><label>Contour ${colorIn('stroke', src.stroke)}</label><label>Épaisseur ${numIn('thick', w0 ? (w0.thick ?? 0.25) : S.wallThick, 'min="0.01" step="0.05" style="width:58px"')} ${U}</label><label>Hauteur ${numIn('wallH', w0 ? (w0.wallH ?? 3) : S.wallH, 'min="0" step="0.5" style="width:52px"')} ${U}</label>`
           + (t === 'wall' && !w0 ? `<label>${selIn('wallLayout', S.wallLayout, { single: 'Mur simple', corridor: 'Couloir' })}</label>${S.wallLayout === 'corridor' ? `<label>Largeur ${numIn('corW', S.corW, 'min="0.1" step="0.25" style="width:52px"')} ${U}</label>` : ''}` : '');
     }
+    else if (t === 'road' || t === 'cross') box = roadToolOptsHTML(t);
     else if (t === 'proc') box = `<label>Motif ${selIn('type', S.procGen.type, Object.fromEntries(Object.entries(GENS).map(([k, v]) => [k, v.label])))}</label><label>Densité ${rangeIn('density', S.procGen.density, 0.2, 3, 0.1)}</label>`;
     else if (t === 'text') box = `<label>Taille ${numIn('size', S.textSize, 'min="4" step="1" style="width:56px"')}</label>`;
     else if (t === 'flow') {
@@ -5502,11 +6963,11 @@ function renderToolOptions() {
   }
   let box2 = '';
   if (S.mode === 'edit' && t === 'select' && S.sel.size) box2 = quickBarHTML();
-  if (S.mode === 'edit' && t === 'node' && S.vertexEdit && nodeSelKeys().size > 1) box2 = `<span class="muted">${nodeSelKeys().size} nœuds</span>${alignBarHTML('node', nodeSelKeys().size)}`;
+  if (S.mode === 'edit' && t === 'node' && S.vertexEdit && nodeSelKeys().size) { const n = nodeSelKeys().size, zb = nodeZBarHTML(); if (n > 1 || zb) box2 = `<span class="muted">${n} nœud${n > 1 ? 's' : ''}</span>${n > 1 ? alignBarHTML('node', n) : ''}${zb}`; }
   const hint = S.mode === 'read' ? 'Mode lecture : clic sur une bulle ou une icône pour voir sa fiche · glisser pour se déplacer' : HINTS[t] || '';
   $('#toolOpts').innerHTML = (box ? `<div class="box">${box}</div>` : '') + (box2 ? `<div class="box">${box2}</div>` : '');
   const sh = $('#stHint'); if (sh) { sh.textContent = hint; sh.title = hint; }
-  const root = $('#toolOpts'); bindAlignBar(root); bindQuickBar(root);
+  const root = $('#toolOpts'); bindAlignBar(root); bindQuickBar(root); bindRoadToolOpts(root); bindNodeZBar(root);
   $('#flowScript', root)?.addEventListener('click', () => { toggleFloat('flow'); renderToolOptions(); });
   $('[data-showops]', root)?.addEventListener('change', e => { e.stopPropagation(); setShowOps(e.target.checked); });
   const target = t === 'proc' ? S.procGen : t === 'flow' || t === 'text' ? S : null;
@@ -5881,20 +7342,20 @@ function styleSection(o, isWall) {
   h += row('Opacité', rangeIn('style.opacity', s.opacity ?? 1, 0, 1, 0.05));
   return h;
 }
-function heightRow(o) { if (slopeOf(o)) return ''; return row('Hauteur au sol', numIn('elev', o.elev, 'step="0.5" placeholder="0"') + `<span class="u">${esc(S.doc.grid.unitName)} (depuis l’étage)</span>`); }
+function heightRow(o) { if (slopeOf(o) || terrainOf(o)) return ''; return row('Hauteur au sol', numIn('elev', o.elev, 'step="0.5" placeholder="0"') + `<span class="u">${esc(S.doc.grid.unitName)} (depuis l’étage)</span>`); }
 function volumeSection(o) {
   const U = esc(S.doc.grid.unitName), wall = o.kind === 'wall';
   return `<div class="sub">${wall ? 'Mur' : 'Volume'}</div>` + row(wall ? 'Hauteur du mur' : 'Hauteur du volume', numIn('wallH', o.wallH ?? 3, 'min="0" step="0.5"') + `<span class="u">${U}</span>`)
     + row('Coupe en iso', wall ? selIn('wallCut', o.wallCut || 'auto', { auto: 'Automatique', never: 'Jamais coupé', always: 'Toujours coupé' }) : selIn('wallCut', o.wallCut === 'always' ? 'always' : 'never', { never: 'Jamais transparent', always: 'Toujours transparent' }))
     + `<p class="muted">${wall ? 'En iso, « Automatique » rend transparents les pans tournés vers toi (réglage dans Hauteurs ▾).' : 'En iso, la forme entière est extrudée : son remplissage devient le dessus du volume, son contour reste décoratif.'}</p>`;
 }
-const RELIEFS = { flat: 'Plat', solid: 'Volume (mur plein)', ramp: 'Pente', stairs: 'Escalier' };
-function reliefOf(o) { return o.slope ? (o.slope.type === 'stairs' ? 'stairs' : 'ramp') : o.solid ? 'solid' : 'flat'; }
+const RELIEFS = { flat: 'Plat', solid: 'Volume (mur plein)', ramp: 'Pente', stairs: 'Escalier', terrain: 'Terrain (points de hauteur)' };
+function reliefOf(o) { return o.terrain ? 'terrain' : o.slope ? (o.slope.type === 'stairs' ? 'stairs' : 'ramp') : o.solid ? 'solid' : 'flat'; }
 function solidRow(o) {
   if (!isClosed(o)) return '';
   const r = reliefOf(o);
   return row('Relief', `<select id="reliefSel">${Object.entries(RELIEFS).map(([k, v]) => `<option value="${k}"${k === r ? ' selected' : ''}>${v}</option>`).join('')}</select>`)
-    + (r === 'solid' ? volumeSection(o) : r === 'flat' ? '' : slopeSection(o));
+    + (r === 'solid' ? volumeSection(o) : r === 'flat' ? '' : r === 'terrain' ? terrainSection(o) : slopeSection(o));
 }
 function slopeSection(o) {
   const sl = o.slope, U = esc(S.doc.grid.unitName), stairs = sl.type === 'stairs';
@@ -5911,7 +7372,8 @@ function slopeSection(o) {
     + `<p class="muted">Avec l’outil Sélection, glisse les poignées <b>bas</b> (blanche) et <b>haut</b> (orange) pour orienter la ${stairs ? 'montée' : 'pente'}. Avant et après ces points, la surface reste plate.</p>`;
 }
 function shapeTools(o) {
-  return `<div class="btnrow"><button id="editPts" title="Outil Édition des nœuds (A)">Éditer les nœuds</button>${o.kind === 'wall' ? '<button id="toDoor" title="Outil Ouverture (D)">Percer une ouverture</button>' : `<button id="mkWalls" title="Crée un mur simple ou un couloir qui suit ce ${nodesClosed(o) ? 'contour' : 'tracé'}">Créer des murs depuis ce ${nodesClosed(o) ? 'contour' : 'tracé'}…</button>`}</div>`;
+  return `<div class="btnrow"><button id="editPts" title="Outil Édition des nœuds (A)">Éditer les nœuds</button>${o.kind === 'wall' ? '<button id="toDoor" title="Outil Ouverture (D)">Percer une ouverture</button>' : `<button id="mkWalls" title="Crée un mur simple ou un couloir qui suit ce ${nodesClosed(o) ? 'contour' : 'tracé'}">Créer des murs depuis ce ${nodesClosed(o) ? 'contour' : 'tracé'}…</button>`}</div>`
+    + (o.kind !== 'wall' && o.kind !== 'proc' ? `<div class="btnrow"><button id="mkRoad" title="Remplace ce ${nodesClosed(o) ? 'contour' : 'tracé'} par une route qui le suit (réglages de l’outil Route)">Créer une route depuis ce ${nodesClosed(o) ? 'contour' : 'tracé'}</button></div>` : '');
 }
 function renderPropsTab(b) {
   const objs = selObjs(); const ro = S.mode !== 'edit';
@@ -5939,17 +7401,25 @@ function renderPropsTab(b) {
       if (t?.kind === 'wall') { if (k.startsWith('style.')) Object.assign(S.wallStyle, deep(t.style)); if (k === 'thick' && isNum(t.thick)) S.wallThick = t.thick; if (k === 'align') S.wallAlign = t.align; if (k === 'wallH' && isNum(t.wallH)) S.wallH = t.wallH; }
       else if (t?.style && k.startsWith('style.') && !SCREEN_KINDS.has(t.kind) && t.kind !== 'proc' && t.kind !== 'text' && t.kind !== 'image') { if (t.wall) Object.assign(S.wallStyle, { stroke: t.style.stroke, sw: t.style.sw }); else Object.assign(S.toolStyle, deep(t.style)); }
       if (t?.kind === 'proc' && k.startsWith('gen.')) S.procGen = deep(t.gen);
+      if (t?.kind === 'road') roadRemember(t, k);
       if (k === 'type' || k === 'title' || k === 'name') renderToolOptions();
     },
   });
   bindActs(b); bindSizeRow(b); bindAlignBar(b);
   $('#editPts', b)?.addEventListener('click', () => { S.sel = new Set([o.id]); S.vertexEdit = o.id; setTool('node'); renderTabBody(); });
   $('#mkWalls', b)?.addEventListener('click', () => wallsFromShapes([o]));
+  $('#mkRoad', b)?.addEventListener('click', () => roadFromShape(o));
+  if (o.kind === 'road') bindRoadProps(b, o);
+  else if (o.kind === 'junction') bindJunctionProps(b, o);
+  else if (['poly', 'path'].includes(o.kind) && !o.closed) bindPathHeights(b, o);
+  if (terrainOf(o)) bindTerrainProps(b, o);
   $('#objLayer', b)?.addEventListener('change', e => { if (e.target.value && e.target.value !== o.layer) moveObjsToLayer([o.id], e.target.value); });
   $('#reliefSel', b)?.addEventListener('change', e => {
     const v = e.target.value;
+    if (v !== 'terrain') delete o.terrain;
     if (v === 'flat') { delete o.solid; delete o.slope; }
     else if (v === 'solid') { o.solid = true; delete o.slope; }
+    else if (v === 'terrain') { delete o.solid; delete o.slope; if (!o.terrain) o.terrain = newTerrain(o); }
     else { delete o.solid; if (!o.slope) { o.slope = defaultSlope(o, v); if (isNum(o.elev) && o.elev) { o.slope.h0 += o.elev; o.slope.h1 += o.elev; } } else o.slope.type = v; }
     markObj(o); commit();
   });
@@ -6381,7 +7851,7 @@ function pasteItems(clip, dx, dy) {
     let L = layerById(o.layer); if (!L || !layerDisplay(L).interactive || L.locked || L.type !== layerTypeForKind(o.kind)) L = targetLayerFor(layerTypeForKind(o.kind));
     const nid = map.get(o.id) || uid(); map.set(o.id, nid); const c = { ...o, id: nid }; translateObj(c, o, dx, dy); addObject(c, L.id); newSel.add(nid);
   }
-  for (const id of newSel) { const c = obj(id); for (const j of ['jA', 'jB']) if (c[j]) { if (map.has(c[j])) c[j] = map.get(c[j]); else delete c[j]; } }
+  for (const id of newSel) { const c = obj(id); for (const j of ['jA', 'jB', 'jS', 'jE']) if (c[j]) { if (map.has(c[j])) c[j] = map.get(c[j]); else delete c[j]; } }
   pruneGroups();
   for (const l of items.filter(o => o.kind === 'link')) { const f = map.get(l.from), t = map.get(l.to); if (!f || !t) continue; addObject({ ...l, id: uid(), from: f, to: t, wps: (l.wps || []).map(p => [p[0] + dx, p[1] + dy]) }, obj(f).layer); }
   S.sel = newSel; commit();
@@ -6412,7 +7882,9 @@ function zorder(dir) {
 }
 function nudge(dx, dy) {
   const objs = selObjs().filter(o => canEdit(o) && o.kind !== 'link'); if (!objs.length) return;
+  junctionMoveStart(objs.map(o => o.id));
   for (const o of objs) { translateObj(o, deep(o), dx, dy); markObj(o); }
+  junctionFollow(objs.map(o => o.id)); junctionMoveEnd(objs.map(o => o.id));
   clearTimeout(nudge.t); nudge.t = setTimeout(() => commit({ keepPanel: true }), 350); scheduleRender();
 }
 function selectAll() {
@@ -6496,6 +7968,10 @@ function helpModal() {
   <h3>Groupes</h3><p><b>Ctrl+G</b> groupe la sélection, <b>Ctrl+Maj+G</b> la dégroupe. Un clic sur un objet groupé sélectionne tout le groupe ; un <b>double-clic</b> entre dans le groupe pour choisir un seul objet (ou un sous-groupe), <b>Échap</b> en ressort. Les groupes peuvent être imbriqués et réunir des objets de calques différents.</p>
   <h3>Taille, alignements et guides</h3><p>Le panneau Propriétés donne la <b>largeur et la hauteur</b> de l’objet ou de la sélection : tape une valeur pour redimensionner (🔗 : garder les proportions). Une multi-sélection a aussi des poignées de redimensionnement (Maj : proportions). Avec plusieurs objets ou groupes, les boutons <b>Aligner</b> (gauche, centre, droite, haut, milieu, bas) se calent sur le premier sélectionné, le dernier ou toute la sélection ; <b>Répartir</b> met des écarts égaux. Les mêmes boutons alignent plusieurs nœuds en mode Nœuds (clic, Maj+clic ou cadre pour les choisir, Ctrl+A pour tous).</p><p>Les <b>guides intelligents</b> (menu Affichage › Grille, ou Ctrl+K « guides ») apparaissent pendant un déplacement : bords et centres alignés avec d’autres objets, écarts égaux répétés. Ils l’emportent sur la grille ; Alt les désactive le temps d’un geste.</p>
   <h3>Copier un style</h3><p>Sélectionne l’objet modèle et copie-le (<b>Ctrl+C</b> ou 🎨 dans Propriétés), puis sélectionne un ou plusieurs autres objets et fais <b>Ctrl+Maj+V</b> (ou 🖌) : ils prennent son style, sans bouger ni changer de forme. Le style passe entre formes, zones de motif et murs (couleurs, trait, opacité ; entre deux murs aussi l’épaisseur et la hauteur ; entre deux zones de motif le motif entier), entre textes (taille, couleur, gras, contour), entre bulles et liens de flow (couleur, type de lien), entre notes et entre images (opacité). Si le presse-papier contient plusieurs objets, chaque objet sélectionné prend le style de l’objet du même type.</p>
+  <h3>Routes</h3><p>L’outil <b>Route</b> (U) trace l’axe de la chaussée. Choisis le nombre de <b>voies par sens</b> (ou <b>sens unique</b>), la largeur d’une voie, les <b>trottoirs</b> et le <b>terre-plein central</b> dans la barre de l’outil ou dans les propriétés : le marquage se dessine tout seul. L’outil <b>Passage piéton</b> (X) se pose d’un clic sur la route. Une ligne ou une courbe existante devient une route avec <b>Créer une route depuis ce tracé</b> ; <b>Arrondir les virages</b> transforme les angles en courbes. <b>Séparer les deux sens</b> crée deux routes à sens unique, chacune avec son tracé. </p>
+  <h3>Carrefours</h3><p>Trace une route dont le bout arrive <b>sur une autre route</b> : un carrefour en T se crée. Pour un croisement, sélectionne les deux routes puis <b>✚ Carrefour</b> (ou clic droit, ou Ctrl+K « carrefour »). Le carrefour arrondit les bordures, prolonge les trottoirs et peut ajouter des lignes de stop, de cédez-le-passage ou des feux, et des passages piétons sur chaque branche. Déplace-le : les routes suivent.</p>
+  <h3>Ronds-points</h3><p>Outil <b>Rond-point</b> (G) : clic sur une route pour poser un rond-point dessus, sur un carrefour pour le transformer, ou dans le vide pour un rond-point seul ; les routes tracées jusqu’à lui s’y rattachent. Dans ses propriétés : rayon, largeur et voies de l’anneau, îlot central, bande franchissable, îlots séparateurs, rayon des entrées, cédez-le-passage ou feux, passages piétons et sens de rotation.</p>
+  <h3>Hauteurs par points</h3><p><b>Le long d’un tracé</b> (route, ligne) : avec l’outil A, sélectionne des nœuds et saisis leur <b>hauteur</b> dans la barre du haut ; entre deux nœuds la hauteur varie régulièrement. <b>Sur une surface</b> : choisis le relief <b>Terrain</b> dans les propriétés d’une forme fermée, puis ajoute des <b>points de hauteur</b> et glisse-les ; la surface passe par tous les points (lissée ou en facettes), avec des courbes de niveau en vue de dessus et un relief ombré en iso.</p>
   <h3>Combiner des formes (booléens)</h3><p>Sélectionne plusieurs formes fermées <b>du même calque</b> : la barre en haut à gauche et le panneau Propriétés proposent <b>Union</b>, <b>Soustraction</b> (les formes du dessus découpent celle du dessous), <b>Intersection</b> et <b>Exclusion</b> (Ctrl+Alt+U / S / I / X). Le résultat garde le style de la forme du dessous ; les courbes deviennent des lignes brisées, et les trous sont gérés. Des <b>murs</b> ne se combinent qu’entre eux : l’union les fusionne en un seul objet qui garde toutes ses portes, fenêtres et GPE (bouton « Dissocier » pour revenir en arrière). « Créer des murs depuis la sélection » fait un seul mur à partir de plusieurs formes : en mode <b>Pièces</b>, un mur sur le contour extérieur et une seule cloison centrée sur chaque limite partagée entre deux pièces, avec un nœud à chaque croisement avec un autre mur (épaisseur des cloisons réglable) ; sinon le contour commun seulement, ou le contour de chaque forme.</p>
   <h3>Changer un objet de calque</h3><p>Glisse l’objet depuis la carte (outil Sélection) et lâche-le sur un calque du panneau, ou glisse-le depuis la liste d’objets d’un calque (▸) vers un autre calque ou entre deux objets. Le champ <b>Calque</b> des Propriétés permet aussi de l’envoyer sur un calque d’un autre étage. Seuls les calques compatibles acceptent l’objet (icônes → calque Icônes, bulles → calque Flow…).</p>
   <h3>Pentes et escaliers</h3><p>Toute forme fermée a un réglage <b>Relief</b> : Plat, Volume, <b>Pente</b> ou <b>Escalier</b>. Règle la hauteur au départ et à l’arrivée, puis oriente la pente en glissant ses poignées <b>bas</b> (blanche) et <b>haut</b> (orange) avec l’outil Sélection. En vue isométrique, la surface est inclinée (ou en marches) avec ses côtés jusqu’au sol ; en vue de dessus, une flèche indique le sens de la montée. L’inclinaison s’affiche en % et en degrés.</p>
@@ -6512,6 +7988,7 @@ function onKey(e) {
   if (mod && k === 'k') { e.preventDefault(); if ($('#cmdPal').hidden) openCmdPal(); else closeCmdPal(); return; }
   if (!$('#cmdPal').hidden) return; // la palette gère ses propres touches
   if (e.key === 'Escape' && (!$('#ctxMenu').hidden || $('#toolFly'))) { closeCtx(); closeFlyout(); return; }
+  if (e.key === 'Escape' && cancelAddHpt()) { scheduleRender(); return; }
   if (mod && k === 's') { e.preventDefault(); saveSmart(e.shiftKey); return; }
   if (mod && k === 'o') { e.preventDefault(); openDoc(); return; }
   if (e.key === 'Escape' && $('#modalBg').style.display === 'flex') { closeModal(); return; }
